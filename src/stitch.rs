@@ -1,0 +1,443 @@
+use crate::config::{OutputPreset, TransitionPreset};
+use crate::ffmpeg::{cmd_no_window, probe_video, EncoderKind};
+use chrono::Local;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+#[derive(Debug, Clone)]
+pub struct ClipSegment {
+    pub path: PathBuf,
+    pub trim_start: f64,
+    pub trim_end: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct StitchJob {
+    pub ffmpeg: PathBuf,
+    pub ffprobe: PathBuf,
+    pub segments: Vec<ClipSegment>,
+    pub clips_root: PathBuf,
+    pub output_dir: PathBuf,
+    pub archive_dir: PathBuf,
+    pub output_preset: OutputPreset,
+    pub crop_ultrawide_16_9: bool,
+    pub encoder: EncoderKind,
+    pub transition: TransitionPreset,
+    pub transition_dur: f64,
+    pub outro_secs: u32,
+    pub mute_game_audio: bool,
+    pub music_path: Option<PathBuf>,
+    pub move_to_archive: bool,
+    pub output_label: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct StitchResult {
+    pub output_path: PathBuf,
+    pub archived_count: usize,
+    pub archive_problems: Vec<String>,
+}
+
+fn even(n: u32) -> u32 {
+    let e = n & !1;
+    if e < 2 { 2 } else { e }
+}
+
+fn safe_filename(s: &str) -> String {
+    let out: String = s
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() {
+        "clips".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn archive_clips(
+    paths: &[PathBuf],
+    clips_root: &Path,
+    archive_dir: &Path,
+) -> (usize, Vec<String>) {
+    let mut moved = 0usize;
+    let mut problems = Vec::new();
+    let root_canon = std::fs::canonicalize(clips_root).unwrap_or_else(|_| clips_root.to_path_buf());
+    let arch_name = archive_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("_used")
+        .to_ascii_lowercase();
+
+    for src in paths {
+        if !src.is_file() {
+            problems.push(format!("{} (not found)", src.display()));
+            continue;
+        }
+        let src_canon = std::fs::canonicalize(src).unwrap_or_else(|_| src.clone());
+        let rel_parent = src_canon
+            .parent()
+            .and_then(|p| p.strip_prefix(&root_canon).ok())
+            .map(|p| p.to_path_buf())
+            .unwrap_or_default();
+
+        if let Some(first) = rel_parent.components().next() {
+            if first.as_os_str().to_string_lossy().to_ascii_lowercase() == arch_name {
+                continue;
+            }
+        }
+
+        let dest_dir = archive_dir.join(&rel_parent);
+        if let Err(e) = std::fs::create_dir_all(&dest_dir) {
+            problems.push(format!("{} ({e})", src.display()));
+            continue;
+        }
+
+        let fname = src
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("clip.mp4");
+        let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
+        let ext = src.extension().and_then(|s| s.to_str()).unwrap_or("mp4");
+
+        let mut dest = dest_dir.join(fname);
+        let mut idx = 1usize;
+        while dest.exists() {
+            dest = dest_dir.join(format!("{stem}_{idx}.{ext}"));
+            idx += 1;
+        }
+
+        match std::fs::rename(src, &dest) {
+            Ok(_) => moved += 1,
+            Err(_) => match std::fs::copy(src, &dest) {
+                Ok(_) => {
+                    let _ = std::fs::remove_file(src);
+                    moved += 1;
+                }
+                Err(e) => problems.push(format!("{fname} ({e})")),
+            },
+        }
+    }
+    (moved, problems)
+}
+
+pub fn run_stitch<F>(job: &StitchJob, mut on_progress: F) -> Result<StitchResult, String>
+where
+    F: FnMut(f32, &str),
+{
+    if job.segments.is_empty() {
+        return Err("No clips selected to stitch.".to_string());
+    }
+    std::fs::create_dir_all(&job.output_dir)
+        .map_err(|e| format!("Could not create output folder: {e}"))?;
+
+    on_progress(0.02, "Probing clips...");
+    let mut infos = Vec::with_capacity(job.segments.len());
+    for seg in &job.segments {
+        let info = probe_video(&job.ffprobe, &seg.path)?;
+        let start = seg.trim_start.max(0.0).min((info.duration - 0.1).max(0.0));
+        let end = if seg.trim_end > start + 0.1 {
+            seg.trim_end.min(info.duration)
+        } else {
+            info.duration
+        };
+        let dur = (end - start).max(0.2);
+        infos.push((seg.path.clone(), info, start, dur));
+    }
+
+    let first_info = &infos[0].1;
+    let fps = first_info.fps.round().clamp(24.0, 60.0) as u32;
+    let (out_w, out_h) = match job.output_preset {
+        OutputPreset::YouTube4K => (3840, 2160),
+        OutputPreset::YouTube1080p => (1920, 1080),
+        OutputPreset::Original => {
+            let w = if first_info.width > 0 { first_info.width } else { 1920 };
+            let h = if first_info.height > 0 { first_info.height } else { 1080 };
+            if job.crop_ultrawide_16_9 && w * 9 > h * 16 {
+                (even(((h as f64) * 16.0 / 9.0).round() as u32), even(h))
+            } else {
+                (even(w), even(h))
+            }
+        }
+    };
+
+    let n = infos.len();
+    let has_music = job.music_path.as_ref().map(|p| p.is_file()).unwrap_or(false);
+    let keep_game_audio = !job.mute_game_audio;
+    let want_audio_stream = keep_game_audio || has_music;
+
+    let mut fc = String::new();
+    let mut cmd = cmd_no_window(&job.ffmpeg);
+    cmd.args(["-hide_banner", "-nostdin", "-y", "-v", "error", "-progress", "pipe:1"]);
+
+    for (path, _info, start, dur) in &infos {
+        cmd.args([
+            "-ss",
+            &format!("{start:.3}"),
+            "-t",
+            &format!("{dur:.3}"),
+            "-i",
+        ])
+        .arg(path);
+    }
+
+    let music_input_idx = if has_music {
+        let mp = job.music_path.as_ref().unwrap();
+        cmd.args(["-stream_loop", "-1", "-i"]).arg(mp);
+        Some(n)
+    } else {
+        None
+    };
+
+    // Per-clip video & audio normalization
+    for (i, (_path, info, _start, dur)) in infos.iter().enumerate() {
+        let mut vchain = Vec::new();
+        if job.crop_ultrawide_16_9 && info.width > 0 && info.height > 0 && info.width * 9 > info.height * 16 {
+            vchain.push("crop=ih*16/9:ih".to_string());
+        }
+        vchain.push(format!(
+            "scale={out_w}:{out_h}:force_original_aspect_ratio=decrease,pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2,setsar=1,setpts=PTS-STARTPTS,fps={fps},format=yuv420p"
+        ));
+        fc.push_str(&format!("[{i}:v:0]{}[v{i}];\n", vchain.join(",")));
+
+        if keep_game_audio {
+            if info.has_audio {
+                fc.push_str(&format!(
+                    "[{i}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[a{i}];\n"
+                ));
+            } else {
+                fc.push_str(&format!(
+                    "anullsrc=r=48000:cl=stereo,atrim=0:{dur:.3},asetpts=PTS-STARTPTS[a{i}];\n"
+                ));
+            }
+        }
+    }
+
+    // Chain clips via InstantCut (concat) or xfade + acrossfade
+    let (mut cur_v, mut cur_a, mut timeline_dur) = if n == 1 {
+        (
+            "[v0]".to_string(),
+            if keep_game_audio { Some("[a0]".to_string()) } else { None },
+            infos[0].3,
+        )
+    } else if let Some(xfade_name) = job.transition.xfade_name() {
+        let mut prev_v = "[v0]".to_string();
+        let mut prev_a = "[a0]".to_string();
+        let mut acc_dur = infos[0].3;
+
+        for i in 1..n {
+            let next_dur = infos[i].3;
+            let d = job
+                .transition_dur
+                .clamp(0.15, 1.5)
+                .min(acc_dur * 0.45)
+                .min(next_dur * 0.45)
+                .max(0.1);
+            let offset = (acc_dur - d).max(0.05);
+            let out_v = format!("[xv{i}]");
+            fc.push_str(&format!(
+                "{prev_v}[v{i}]xfade=transition={xfade_name}:duration={d:.3}:offset={offset:.3}{out_v};\n"
+            ));
+            prev_v = out_v;
+
+            if keep_game_audio {
+                let out_a = format!("[xa{i}]");
+                fc.push_str(&format!(
+                    "{prev_a}[a{i}]acrossfade=d={d:.3}:c1=tri:c2=tri{out_a};\n"
+                ));
+                prev_a = out_a;
+            }
+            acc_dur = offset + next_dur;
+        }
+        (
+            prev_v,
+            if keep_game_audio { Some(prev_a) } else { None },
+            acc_dur,
+        )
+    } else {
+        // Instant Cut -> concat
+        let mut concat_inputs = String::new();
+        for i in 0..n {
+            concat_inputs.push_str(&format!("[v{i}]"));
+            if keep_game_audio {
+                concat_inputs.push_str(&format!("[a{i}]"));
+            }
+        }
+        if keep_game_audio {
+            fc.push_str(&format!(
+                "{concat_inputs}concat=n={n}:v=1:a=1[cv][ca];\n"
+            ));
+        } else {
+            fc.push_str(&format!("{concat_inputs}concat=n={n}:v=1:a=0[cv];\n"));
+        }
+        let sum_dur: f64 = infos.iter().map(|x| x.3).sum();
+        (
+            "[cv]".to_string(),
+            if keep_game_audio { Some("[ca]".to_string()) } else { None },
+            sum_dur,
+        )
+    };
+
+    // Optional black screen outro
+    if job.outro_secs > 0 {
+        let outro_d = job.outro_secs as f64;
+        fc.push_str(&format!(
+            "color=c=black:s={out_w}x{out_h}:r={fps}:d={outro_d:.3},setsar=1,setpts=PTS-STARTPTS,fps={fps},format=yuv420p[ov];\n"
+        ));
+        if let Some(ref ca) = cur_a {
+            fc.push_str(&format!(
+                "anullsrc=r=48000:cl=stereo,atrim=0:{outro_d:.3},asetpts=PTS-STARTPTS[oa];\n"
+            ));
+            fc.push_str(&format!(
+                "{cur_v}{ca}[ov][oa]concat=n=2:v=1:a=1[vout][agame];\n"
+            ));
+            cur_v = "[vout]".to_string();
+            cur_a = Some("[agame]".to_string());
+        } else {
+            fc.push_str(&format!("{cur_v}[ov]concat=n=2:v=1:a=0[vout];\n"));
+            cur_v = "[vout]".to_string();
+        }
+        timeline_dur += outro_d;
+    }
+
+    // Optional background music
+    let final_a = if let Some(midx) = music_input_idx {
+        let fade_dur = 2.0f64.min(timeline_dur * 0.25);
+        let fade_st = (timeline_dur - fade_dur).max(0.0);
+        let vol = if keep_game_audio { 0.35 } else { 0.85 };
+        fc.push_str(&format!(
+            "[{midx}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=0:{timeline_dur:.3},asetpts=PTS-STARTPTS,volume={vol:.2},afade=t=out:st={fade_st:.3}:d={fade_dur:.3}[mus];\n"
+        ));
+        if let Some(ref ga) = cur_a {
+            fc.push_str(&format!(
+                "{ga}[mus]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout];\n"
+            ));
+            Some("[aout]".to_string())
+        } else {
+            Some("[mus]".to_string())
+        }
+    } else {
+        cur_a
+    };
+
+    // Strip trailing semicolon/newline from filter_complex
+    let fc_clean = fc.trim_end().trim_end_matches(';').to_string();
+
+    let stamp = Local::now().format("%Y%m%d_%H%M%S");
+    let base_name = safe_filename(&job.output_label);
+    let mut out_path = job.output_dir.join(format!("{base_name}_{stamp}.mp4"));
+    let mut clash = 1usize;
+    while out_path.exists() {
+        out_path = job
+            .output_dir
+            .join(format!("{base_name}_{stamp}_{clash}.mp4"));
+        clash += 1;
+    }
+
+    let script_path = std::env::temp_dir().join(format!(
+        "clipfarm_fc_{}_{}.txt",
+        std::process::id(),
+        stamp
+    ));
+    std::fs::write(&script_path, &fc_clean)
+        .map_err(|e| format!("Failed to write filter script: {e}"))?;
+
+    cmd.arg("-filter_complex_script").arg(&script_path);
+    cmd.args(["-map", &cur_v]);
+    if let Some(ref fa) = final_a {
+        cmd.args(["-map", fa]);
+    }
+    cmd.args(job.encoder.ffmpeg_args());
+    cmd.args(["-pix_fmt", "yuv420p"]);
+    if want_audio_stream && final_a.is_some() {
+        cmd.args(["-c:a", "aac", "-b:a", "192k"]);
+    } else {
+        cmd.arg("-an");
+    }
+    cmd.args(["-movflags", "+faststart"]).arg(&out_path);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    on_progress(
+        0.05,
+        &format!(
+            "Encoding {} clip(s) with {} ({out_w}x{out_h})...",
+            n,
+            job.encoder.display_label()
+        ),
+    );
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Could not start ffmpeg: {e}"))?;
+
+    let stderr_handle = child.stderr.take().map(|err_pipe| {
+        std::thread::spawn(move || {
+            let mut s = String::new();
+            let mut r = BufReader::new(err_pipe);
+            let _ = std::io::Read::read_to_string(&mut r, &mut s);
+            s
+        })
+    });
+
+    if let Some(stdout_pipe) = child.stdout.take() {
+        let reader = BufReader::new(stdout_pipe);
+        for line in reader.lines().map_while(Result::ok) {
+            if let Some(val) = line.strip_prefix("out_time_us=") {
+                if let Ok(us) = val.trim().parse::<f64>() {
+                    let secs = us / 1_000_000.0;
+                    let pct = if timeline_dur > 0.1 {
+                        (secs / timeline_dur).clamp(0.0, 0.99) as f32
+                    } else {
+                        0.5
+                    };
+                    on_progress(
+                        pct,
+                        &format!(
+                            "Encoding... {:.0}% ({:.0}s / {:.0}s)",
+                            pct * 100.0,
+                            secs.min(timeline_dur),
+                            timeline_dur
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("Failed waiting for ffmpeg: {e}"))?;
+    let _ = std::fs::remove_file(&script_path);
+    let stderr_text = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if !status.success() {
+        let _ = std::fs::remove_file(&out_path);
+        let tail: String = stderr_text.chars().take(1500).collect();
+        return Err(format!("FFmpeg failed (exit {:?}):\n{tail}", status.code()));
+    }
+
+    let (archived_count, archive_problems) = if job.move_to_archive {
+        on_progress(0.99, "Moving used clips to archive...");
+        let used_paths: Vec<PathBuf> = job.segments.iter().map(|s| s.path.clone()).collect();
+        archive_clips(&used_paths, &job.clips_root, &job.archive_dir)
+    } else {
+        (0, Vec::new())
+    };
+
+    on_progress(1.0, "Done!");
+    Ok(StitchResult {
+        output_path: out_path,
+        archived_count,
+        archive_problems,
+    })
+}

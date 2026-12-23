@@ -1,0 +1,2856 @@
+use crate::audio::{analyze_clip_trim, analyze_music_file, snap_clips_to_beats, BeatAnalysis};
+use crate::config::{AppConfig, EncoderChoice, OutputPreset, TransitionPreset};
+use crate::ffmpeg::{
+    detect_encoder, grab_frame_png, open_folder_in_explorer, play_video, probe_video,
+    open_with_default, reveal_file_in_explorer, EncoderKind, Tools, VideoInfo,
+};
+use crate::library::{
+    apply_auto_order, fmt_dur, fmt_mtime, fmt_total_dur, fmt_ts, human_size, list_subfolders_ex,
+    scan_clips_ex, scan_compiled_videos, scan_saved_thumbnails, AutoOrderPreset, ClipEntry,
+    CompiledVideoEntry, SavedThumbEntry,
+    ALL_CLIPS_LABEL, TOP_LEVEL_LABEL,
+};
+use crate::stitch::{run_stitch, ClipSegment, StitchJob};
+use crate::thumbnail::{
+    decode_png_rgba, discover_fonts, is_ultrawide, render_thumbnail, save_thumbnail_jpg,
+    save_thumbnail_jpg_to,
+    solid_placeholder, FontInfo, ThumbParams, TEXT_COLORS,
+};
+use eframe::egui::{self, Color32, ColorImage, RichText, TextureHandle, TextureOptions, Vec2};
+use image::RgbaImage;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+
+const BG_DARK: Color32 = Color32::from_rgb(24, 24, 29);
+const PANEL_DARK: Color32 = Color32::from_rgb(34, 34, 41);
+const ACCENT: Color32 = Color32::from_rgb(255, 113, 0);
+const TEXT_MUTED: Color32 = Color32::from_rgb(154, 154, 165);
+const COLOR_OK: Color32 = Color32::from_rgb(107, 214, 138);
+const COLOR_ERR: Color32 = Color32::from_rgb(255, 107, 107);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Stitcher,
+    MyVideos,
+    Thumbnail,
+    Music,
+}
+
+enum BgEvent {
+    EncoderDetected(EncoderKind),
+    ClipProbed {
+        path: PathBuf,
+        info: VideoInfo,
+    },
+    CompiledProbed {
+        path: PathBuf,
+        info: VideoInfo,
+        thumb_rgba: Option<RgbaImage>,
+    },
+    TrimProgress {
+        done: usize,
+        total: usize,
+        path: PathBuf,
+        range: (f64, f64),
+    },
+    TrimFinished,
+    MusicAnalyzed {
+        path: PathBuf,
+        result: Result<BeatAnalysis, String>,
+    },
+    StitchProgress {
+        pct: f32,
+        msg: String,
+    },
+    StitchFinished(Result<(PathBuf, usize, Vec<String>), String>),
+    ThumbVideoLoaded {
+        path: PathBuf,
+        info: VideoInfo,
+    },
+    ThumbFrameLoaded {
+        path: PathBuf,
+        timestamp: f64,
+        rgba: RgbaImage,
+    },
+    ThumbSampleLoaded {
+        path: PathBuf,
+        idx: usize,
+        timestamp: f64,
+        rgba: RgbaImage,
+    },
+    Error(String),
+    OllamaProbe {
+        models: Result<Vec<String>, String>,
+        manual: bool,
+    },
+    AiBestFrame {
+        path: PathBuf,
+        result: Result<crate::ollama::BestFrameOutcome, String>,
+    },
+    AiSuggest {
+        path: PathBuf,
+        result: Result<crate::ollama::SuggestResult, String>,
+    },
+    AiOpener(Result<crate::ollama::OpenerOutcome, String>),
+    AiOrder(Result<crate::ollama::OrderOutcome, String>),
+}
+
+pub struct ClipFarmApp {
+    config: AppConfig,
+    tools: Tools,
+    detected_encoder: EncoderKind,
+    tab: Tab,
+    show_settings: bool,
+
+    // Background messaging
+    tx: Sender<BgEvent>,
+    rx: Receiver<BgEvent>,
+
+    // Tab 1: Stitcher
+    subfolders: Vec<String>,
+    selected_folder: String,
+    clips: Vec<ClipEntry>,
+    probing_paths: HashSet<PathBuf>,
+    music_path: Option<PathBuf>,
+    music_analysis: Option<BeatAnalysis>,
+    music_analyzing: bool,
+    trim_scanning: bool,
+    stitching: bool,
+    stitch_progress: f32,
+    stitch_status: String,
+    last_output: Option<PathBuf>,
+    ultrawide_hint_shown: bool,
+
+    // Tab 2: My Videos
+    compiled_videos: Vec<CompiledVideoEntry>,
+    compiled_thumbs: HashMap<PathBuf, TextureHandle>,
+    compiled_probing: HashSet<PathBuf>,
+    saved_thumbs: Vec<SavedThumbEntry>,
+    saved_thumb_tex: HashMap<PathBuf, TextureHandle>,
+
+    // Tab 3: Thumbnail Maker
+    fonts: Vec<FontInfo>,
+    selected_font_idx: usize,
+    thumb_video: Option<PathBuf>,
+    thumb_info: Option<VideoInfo>,
+    thumb_time: f64,
+    thumb_src_frame: Option<RgbaImage>,
+    thumb_rendered: Option<RgbaImage>,
+    thumb_preview_tex: Option<TextureHandle>,
+    thumb_samples: Vec<Option<(f64, TextureHandle)>>,
+    thumb_params: ThumbParams,
+    thumb_dirty: bool,
+    thumb_loading_frame: bool,
+    thumb_last_saved: Option<PathBuf>,
+    thumb_status: String,
+    /// (ok, message) of the last save attempt; shown as a green/red banner until dismissed.
+    thumb_save_result: Option<(bool, String)>,
+
+    // Global status
+    status_msg: String,
+    status_is_err: bool,
+
+    // Tab 4: Music Library
+    music: crate::music_ui::MusicUi,
+
+    // Optional local AI (Ollama)
+    ollama_models: Vec<String>,
+    /// None = not probed yet, Some(true) = reachable, Some(false) = not detected.
+    ollama_detected: Option<bool>,
+    ollama_probing: bool,
+    ollama_probe_msg: String,
+    ai_thumb_busy: bool,
+    ai_thumb_status: String,
+    ai_thumb_err: bool,
+    ai_lines: Vec<String>,
+    ai_title: String,
+    ai_tags: String,
+    ai_opener_busy: bool,
+    ai_opener_status: String,
+    ai_opener_err: bool,
+    ai_thumb_cancel: Arc<AtomicBool>,
+    ai_opener_cancel: Arc<AtomicBool>,
+    ai_thumb_started: Option<std::time::Instant>,
+    ai_opener_started: Option<std::time::Instant>,
+}
+
+impl ClipFarmApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        apply_theme(&cc.egui_ctx);
+
+        let config = AppConfig::load();
+        let tools = Tools::discover(
+            config.ffmpeg_path.as_deref(),
+            config.ffprobe_path.as_deref(),
+            config.ffplay_path.as_deref(),
+        );
+        let fonts = discover_fonts();
+        let (tx, rx) = mpsc::channel();
+
+        let mut thumb_params = ThumbParams::default();
+        if let Some(f) = fonts.first() {
+            thumb_params.font_path = Some(f.path.clone());
+        }
+
+        let mut app = Self {
+            config,
+            tools,
+            detected_encoder: EncoderKind::Libx264,
+            tab: Tab::Stitcher,
+            show_settings: false,
+            tx,
+            rx,
+            subfolders: Vec::new(),
+            selected_folder: ALL_CLIPS_LABEL.to_string(),
+            clips: Vec::new(),
+            probing_paths: HashSet::new(),
+            music_path: None,
+            music_analysis: None,
+            music_analyzing: false,
+            trim_scanning: false,
+            stitching: false,
+            stitch_progress: 0.0,
+            stitch_status: String::new(),
+            last_output: None,
+            ultrawide_hint_shown: false,
+            compiled_videos: Vec::new(),
+            compiled_thumbs: HashMap::new(),
+            compiled_probing: HashSet::new(),
+            saved_thumbs: Vec::new(),
+            saved_thumb_tex: HashMap::new(),
+            fonts,
+            selected_font_idx: 0,
+            thumb_video: None,
+            thumb_info: None,
+            thumb_time: 0.0,
+            thumb_src_frame: None,
+            thumb_rendered: None,
+            thumb_preview_tex: None,
+            thumb_samples: vec![None; 6],
+            thumb_params,
+            thumb_dirty: false,
+            thumb_loading_frame: false,
+            thumb_last_saved: None,
+            thumb_status: String::new(),
+            thumb_save_result: None,
+            status_msg: "Ready.".to_string(),
+            status_is_err: false,
+            music: crate::music_ui::MusicUi::new(),
+            ollama_models: Vec::new(),
+            ollama_detected: None,
+            ollama_probing: false,
+            ollama_probe_msg: String::new(),
+            ai_thumb_busy: false,
+            ai_thumb_status: String::new(),
+            ai_thumb_err: false,
+            ai_lines: Vec::new(),
+            ai_title: String::new(),
+            ai_tags: String::new(),
+            ai_opener_busy: false,
+            ai_opener_status: String::new(),
+            ai_opener_err: false,
+            ai_thumb_cancel: Arc::new(AtomicBool::new(false)),
+            ai_opener_cancel: Arc::new(AtomicBool::new(false)),
+            ai_thumb_started: None,
+            ai_opener_started: None,
+        };
+
+        app.spawn_encoder_detection();
+        app.refresh_clips();
+        app.refresh_compiled();
+        // Quiet, non-blocking Ollama probe (2s timeout) so Settings can show whether it's detected.
+        app.probe_ollama(false);
+        app
+    }
+
+    fn probe_ollama(&mut self, manual: bool) {
+        if self.ollama_probing {
+            return;
+        }
+        self.ollama_probing = true;
+        if manual {
+            self.ollama_probe_msg = "Checking Ollama...".to_string();
+        }
+        let url = self.config.ollama_url.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let models = crate::ollama::list_models(&url, 2);
+            let _ = tx.send(BgEvent::OllamaProbe { models, manual });
+        });
+    }
+
+    fn ai_on(&self) -> bool {
+        self.config.ai_enabled
+    }
+
+    fn ai_model(&self) -> String {
+        crate::ollama::resolve_model(&self.config.ollama_model, &self.ollama_models)
+    }
+
+    /// Runs an AI job, turning a panic into an error so the busy spinner always clears.
+    fn ai_guard<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+            Ok(r) => r,
+            Err(_) => Err("The AI request failed unexpectedly. Try again.".to_string()),
+        }
+    }
+
+    fn ai_elapsed_label(started: Option<std::time::Instant>) -> String {
+        match started {
+            Some(t) => format!("{}s", t.elapsed().as_secs()),
+            None => String::new(),
+        }
+    }
+
+    fn start_ai_best_frame(&mut self) {
+        if self.ai_thumb_busy {
+            return;
+        }
+        let Some(path) = self.thumb_video.clone() else {
+            self.ai_thumb_status = "Load a video first.".to_string();
+            self.ai_thumb_err = true;
+            return;
+        };
+        let Some(ff) = self.tools.ffmpeg.clone() else {
+            self.ai_thumb_status = "FFmpeg not found.".to_string();
+            self.ai_thumb_err = true;
+            return;
+        };
+        let dur = self.thumb_info.as_ref().map(|i| i.duration).unwrap_or(0.0);
+        if dur <= 0.0 {
+            self.ai_thumb_status = "Still loading the video, try again in a moment.".to_string();
+            self.ai_thumb_err = true;
+            return;
+        }
+        let url = self.config.ollama_url.clone();
+        let model = self.ai_model();
+        let vibe = self.config.ai_vibe_hint.clone();
+        self.ai_thumb_busy = true;
+        self.ai_thumb_err = false;
+        self.ai_thumb_status = format!("Asking {model}... (scanning for peak-action frames)");
+        self.ai_thumb_started = Some(std::time::Instant::now());
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.ai_thumb_cancel = cancel.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = Self::ai_guard(|| crate::ollama::pick_best_frame(&ff, &path, dur, &url, &model, Some(&cancel), &vibe));
+            let _ = tx.send(BgEvent::AiBestFrame { path, result });
+        });
+    }
+
+    fn start_ai_suggest(&mut self) {
+        if self.ai_thumb_busy {
+            return;
+        }
+        let Some(path) = self.thumb_video.clone() else {
+            self.ai_thumb_status = "Load a video first.".to_string();
+            self.ai_thumb_err = true;
+            return;
+        };
+        let Some(frame) = self.thumb_src_frame.clone() else {
+            self.ai_thumb_status = "Wait for a frame to load first.".to_string();
+            self.ai_thumb_err = true;
+            return;
+        };
+        let url = self.config.ollama_url.clone();
+        let model = self.ai_model();
+        let vibe = self.config.ai_vibe_hint.clone();
+        self.ai_thumb_busy = true;
+        self.ai_thumb_err = false;
+        self.ai_thumb_status = format!("Asking {model}...");
+        self.ai_thumb_started = Some(std::time::Instant::now());
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.ai_thumb_cancel = cancel.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("video").to_string();
+            let result = Self::ai_guard(|| crate::ollama::suggest_text(&frame, &name, &url, &model, Some(&cancel), &vibe).map(|(r, _)| r));
+            let _ = tx.send(BgEvent::AiSuggest { path, result });
+        });
+    }
+
+    fn start_ai_opener(&mut self) {
+        if self.ai_opener_busy || self.stitching {
+            return;
+        }
+        let Some(ff) = self.tools.ffmpeg.clone() else {
+            self.ai_opener_status = "FFmpeg not found.".to_string();
+            self.ai_opener_err = true;
+            return;
+        };
+        let fp = self.tools.ffprobe.clone();
+        let clips: Vec<(PathBuf, Option<f64>, Option<(f64, f64)>)> = self
+            .clips
+            .iter()
+            .filter(|c| c.included)
+            .map(|c| {
+                let trim = if self.config.auto_trim_enabled { c.trim_range } else { None };
+                (c.path.clone(), c.duration, trim)
+            })
+            .collect();
+        if clips.len() < 2 {
+            self.ai_opener_status = "Include at least 2 clips first.".to_string();
+            self.ai_opener_err = true;
+            return;
+        }
+        let url = self.config.ollama_url.clone();
+        let model = self.ai_model();
+        let vibe = self.config.ai_vibe_hint.clone();
+        self.ai_opener_busy = true;
+        self.ai_opener_err = false;
+        self.ai_opener_status = format!("Asking {model}... (finding each clip's peak moment)");
+        self.ai_opener_started = Some(std::time::Instant::now());
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.ai_opener_cancel = cancel.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = Self::ai_guard(|| crate::ollama::pick_opener(&ff, fp.as_deref(), &clips, &url, &model, Some(&cancel), &vibe));
+            let _ = tx.send(BgEvent::AiOpener(result));
+        });
+    }
+
+
+    fn start_ai_order(&mut self) {
+        if self.ai_opener_busy || self.stitching {
+            return;
+        }
+        let Some(ff) = self.tools.ffmpeg.clone() else {
+            self.ai_opener_status = "FFmpeg not found.".to_string();
+            self.ai_opener_err = true;
+            return;
+        };
+        let fp = self.tools.ffprobe.clone();
+        let clips: Vec<(PathBuf, Option<f64>, Option<(f64, f64)>)> = self
+            .clips
+            .iter()
+            .filter(|c| c.included)
+            .map(|c| {
+                let trim = if self.config.auto_trim_enabled { c.trim_range } else { None };
+                (c.path.clone(), c.duration, trim)
+            })
+            .collect();
+        if clips.len() < 2 {
+            self.ai_opener_status = "Include at least 2 clips first.".to_string();
+            self.ai_opener_err = true;
+            return;
+        }
+        let url = self.config.ollama_url.clone();
+        let model = self.ai_model();
+        let vibe = self.config.ai_vibe_hint.clone();
+        self.ai_opener_busy = true;
+        self.ai_opener_err = false;
+        self.ai_opener_status = format!("Asking {model} to order clips... (finding each clip's peak moment)");
+        self.ai_opener_started = Some(std::time::Instant::now());
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.ai_opener_cancel = cancel.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = Self::ai_guard(|| crate::ollama::order_clips(&ff, fp.as_deref(), &clips, &url, &model, Some(&cancel), &vibe));
+            let _ = tx.send(BgEvent::AiOrder(result));
+        });
+    }
+
+    fn spawn_encoder_detection(&self) {
+        if let Some(ff) = self.tools.ffmpeg.clone() {
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                let enc = detect_encoder(&ff);
+                let _ = tx.send(BgEvent::EncoderDetected(enc));
+            });
+        }
+    }
+
+    fn rediscover_tools(&mut self) {
+        self.tools = Tools::discover(
+            self.config.ffmpeg_path.as_deref(),
+            self.config.ffprobe_path.as_deref(),
+            self.config.ffplay_path.as_deref(),
+        );
+        self.spawn_encoder_detection();
+    }
+
+    fn refresh_clips(&mut self) {
+        self.subfolders = list_subfolders_ex(
+            &self.config.clips_dir,
+            &self.config.output_dir,
+            &self.config.archive_dir,
+            Some(&self.config.music_dir),
+        );
+        if self.selected_folder != ALL_CLIPS_LABEL
+            && self.selected_folder != TOP_LEVEL_LABEL
+            && !self.subfolders.contains(&self.selected_folder)
+        {
+            self.selected_folder = ALL_CLIPS_LABEL.to_string();
+        }
+        self.clips = scan_clips_ex(
+            &self.config.clips_dir,
+            &self.config.output_dir,
+            &self.config.archive_dir,
+            Some(&self.config.music_dir),
+            &self.selected_folder,
+        );
+        self.probing_paths.clear();
+        self.spawn_clip_probes();
+    }
+
+    fn spawn_clip_probes(&mut self) {
+        let Some(fp) = self.tools.ffprobe.clone() else {
+            return;
+        };
+        let to_probe: Vec<PathBuf> = self
+            .clips
+            .iter()
+            .filter(|c| c.duration.is_none() && !self.probing_paths.contains(&c.path))
+            .map(|c| c.path.clone())
+            .collect();
+        for p in &to_probe {
+            self.probing_paths.insert(p.clone());
+        }
+        if to_probe.is_empty() {
+            return;
+        }
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            for path in to_probe {
+                if let Ok(info) = probe_video(&fp, &path) {
+                    let _ = tx.send(BgEvent::ClipProbed { path, info });
+                }
+            }
+        });
+    }
+
+    fn refresh_compiled(&mut self) {
+        self.compiled_videos = scan_compiled_videos(&self.config.output_dir);
+        self.saved_thumbs = scan_saved_thumbnails(&self.config.output_dir);
+        self.compiled_probing.clear();
+        let Some(fp) = self.tools.ffprobe.clone() else {
+            return;
+        };
+        let ff = self.tools.ffmpeg.clone();
+        let to_probe: Vec<PathBuf> = self
+            .compiled_videos
+            .iter()
+            .map(|v| v.path.clone())
+            .collect();
+        for p in &to_probe {
+            self.compiled_probing.insert(p.clone());
+        }
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            for path in to_probe {
+                if let Ok(info) = probe_video(&fp, &path) {
+                    let thumb_rgba = ff.as_ref().and_then(|ffp| {
+                        let ts = (info.duration * 0.2).max(0.5);
+                        grab_frame_png(ffp, &path, ts, Some(240))
+                            .ok()
+                            .and_then(|b| decode_png_rgba(&b).ok())
+                    });
+                    let _ = tx.send(BgEvent::CompiledProbed {
+                        path,
+                        info,
+                        thumb_rgba,
+                    });
+                }
+            }
+        });
+    }
+
+    fn open_in_thumbnail_maker(&mut self, path: PathBuf) {
+        self.tab = Tab::Thumbnail;
+        self.load_thumbnail_video(path);
+    }
+
+    fn load_thumbnail_video(&mut self, path: PathBuf) {
+        let Some(fp) = self.tools.ffprobe.clone() else {
+            self.set_status("FFprobe not found. Please locate ffmpeg/ffprobe in Settings.", true);
+            return;
+        };
+        let Some(ff) = self.tools.ffmpeg.clone() else {
+            self.set_status("FFmpeg not found. Please locate ffmpeg in Settings.", true);
+            return;
+        };
+        self.thumb_video = Some(path.clone());
+        self.thumb_info = None;
+        self.thumb_src_frame = None;
+        self.thumb_rendered = None;
+        self.thumb_preview_tex = None;
+        self.thumb_samples = vec![None; 6];
+        self.thumb_loading_frame = true;
+        self.thumb_status = "Loading video & sample frames...".to_string();
+        self.ai_lines.clear();
+        self.ai_title.clear();
+        self.ai_tags.clear();
+        if !self.ai_thumb_busy {
+            self.ai_thumb_status.clear();
+        }
+
+        let tx = self.tx.clone();
+        std::thread::spawn(move || match probe_video(&fp, &path) {
+            Ok(info) => {
+                let dur = info.duration.max(0.1);
+                let _ = tx.send(BgEvent::ThumbVideoLoaded {
+                    path: path.clone(),
+                    info: info.clone(),
+                });
+                let initial_t = (dur * 0.25).clamp(0.0, (dur - 0.1).max(0.0));
+                if let Ok(png) = grab_frame_png(&ff, &path, initial_t, None) {
+                    if let Ok(rgba) = decode_png_rgba(&png) {
+                        let _ = tx.send(BgEvent::ThumbFrameLoaded {
+                            path: path.clone(),
+                            timestamp: initial_t,
+                            rgba,
+                        });
+                    }
+                }
+                // Extract 6 sample frames across the video
+                for idx in 0..6 {
+                    let frac = (idx as f64 + 0.5) / 6.0;
+                    let ts = (dur * frac).clamp(0.0, (dur - 0.1).max(0.0));
+                    if let Ok(png) = grab_frame_png(&ff, &path, ts, Some(180)) {
+                        if let Ok(rgba) = decode_png_rgba(&png) {
+                            let _ = tx.send(BgEvent::ThumbSampleLoaded {
+                                path: path.clone(),
+                                idx,
+                                timestamp: ts,
+                                rgba,
+                            });
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = tx.send(BgEvent::Error(e));
+            }
+        });
+    }
+
+    fn request_thumb_frame(&mut self, ts: f64) {
+        let Some(path) = self.thumb_video.clone() else {
+            return;
+        };
+        let Some(ff) = self.tools.ffmpeg.clone() else {
+            return;
+        };
+        let max_t = self
+            .thumb_info
+            .as_ref()
+            .map(|i| (i.duration - 0.05).max(0.0))
+            .unwrap_or(ts);
+        let ts = ts.clamp(0.0, max_t);
+        self.thumb_time = ts;
+        self.thumb_loading_frame = true;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || match grab_frame_png(&ff, &path, ts, None) {
+            Ok(png) => match decode_png_rgba(&png) {
+                Ok(rgba) => {
+                    let _ = tx.send(BgEvent::ThumbFrameLoaded {
+                        path,
+                        timestamp: ts,
+                        rgba,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(BgEvent::Error(e));
+                }
+            },
+            Err(e) => {
+                let _ = tx.send(BgEvent::Error(e));
+            }
+        });
+    }
+
+    fn start_trim_scan(&mut self) {
+        if self.trim_scanning || self.stitching {
+            return;
+        }
+        let Some(ff) = self.tools.ffmpeg.clone() else {
+            self.set_status("FFmpeg not found.", true);
+            return;
+        };
+        let targets: Vec<(PathBuf, f64)> = self
+            .clips
+            .iter()
+            .filter(|c| c.included)
+            .filter_map(|c| c.duration.map(|d| (c.path.clone(), d)))
+            .collect();
+        if targets.is_empty() {
+            self.set_status("No probed included clips to scan.", true);
+            return;
+        }
+        self.trim_scanning = true;
+        self.config.auto_trim_enabled = true;
+        self.config.save();
+        let pad = self.config.trim_pad_secs as f64;
+        let min_keep = self.config.trim_min_secs as f64;
+        let tx = self.tx.clone();
+        let total = targets.len();
+        self.set_status(&format!("Scanning {total} clip(s) for dead areas..."), false);
+
+        std::thread::spawn(move || {
+            for (idx, (path, dur)) in targets.into_iter().enumerate() {
+                if let Ok(range) = analyze_clip_trim(&ff, &path, dur, pad, min_keep) {
+                    let _ = tx.send(BgEvent::TrimProgress {
+                        done: idx + 1,
+                        total,
+                        path,
+                        range,
+                    });
+                }
+            }
+            let _ = tx.send(BgEvent::TrimFinished);
+        });
+    }
+
+    fn pick_music(&mut self) {
+        if let Some(p) = rfd::FileDialog::new()
+            .set_title("Choose background music")
+            .add_filter("Audio files", &["mp3", "wav", "flac", "m4a", "ogg", "aac", "opus"])
+            .pick_file()
+        {
+            self.music_path = Some(p.clone());
+            self.music_analysis = None;
+            if let Some(ff) = self.tools.ffmpeg.clone() {
+                self.music_analyzing = true;
+                self.set_status("Analyzing music BPM & beats...", false);
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let res = analyze_music_file(&ff, &p);
+                    let _ = tx.send(BgEvent::MusicAnalyzed { path: p, result: res });
+                });
+            }
+        }
+    }
+
+    fn compute_effective_segments(&self) -> Vec<(PathBuf, f64, f64)> {
+        let mut raw: Vec<(PathBuf, f64, f64, f64)> = self
+            .clips
+            .iter()
+            .filter(|c| c.included)
+            .map(|c| {
+                let dur = c.duration.unwrap_or(10.0);
+                let (s, e) = if self.config.auto_trim_enabled {
+                    c.trim_range.unwrap_or((0.0, dur))
+                } else {
+                    (0.0, dur)
+                };
+                (c.path.clone(), s, e, dur)
+            })
+            .collect();
+
+        if self.config.snap_to_beats {
+            if let Some(ref analysis) = self.music_analysis {
+                let xfade_d = if self.config.transition.xfade_name().is_some() {
+                    self.config.transition_dur as f64
+                } else {
+                    0.0
+                };
+                let tuples: Vec<(f64, f64, f64)> =
+                    raw.iter().map(|(_, s, e, orig)| (*s, *e, *orig)).collect();
+                let snapped = snap_clips_to_beats(
+                    &tuples,
+                    xfade_d,
+                    &analysis.beats,
+                    self.config.trim_min_secs as f64,
+                );
+                for (item, (ns, ne)) in raw.iter_mut().zip(snapped.into_iter()) {
+                    item.1 = ns;
+                    item.2 = ne;
+                }
+            }
+        }
+
+        raw.into_iter().map(|(p, s, e, _)| (p, s, e)).collect()
+    }
+
+    fn start_stitch(&mut self) {
+        if self.stitching {
+            return;
+        }
+        let (Some(ff), Some(fp)) = (self.tools.ffmpeg.clone(), self.tools.ffprobe.clone()) else {
+            self.set_status("FFmpeg / ffprobe not found. Configure in Folders & Settings.", true);
+            return;
+        };
+        let segs_raw = self.compute_effective_segments();
+        if segs_raw.is_empty() {
+            self.set_status("Include at least one clip first.", true);
+            return;
+        }
+        let segments: Vec<ClipSegment> = segs_raw
+            .into_iter()
+            .map(|(path, trim_start, trim_end)| ClipSegment {
+                path,
+                trim_start,
+                trim_end,
+            })
+            .collect();
+
+        let encoder = EncoderKind::from_choice(self.config.encoder_choice, self.detected_encoder);
+        let label = if self.selected_folder == ALL_CLIPS_LABEL {
+            "all_clips".to_string()
+        } else if self.selected_folder == TOP_LEVEL_LABEL {
+            "clips".to_string()
+        } else {
+            self.selected_folder.clone()
+        };
+
+        let job = StitchJob {
+            ffmpeg: ff,
+            ffprobe: fp,
+            segments,
+            clips_root: self.config.clips_dir.clone(),
+            output_dir: self.config.output_dir.clone(),
+            archive_dir: self.config.archive_dir.clone(),
+            output_preset: self.config.output_preset,
+            crop_ultrawide_16_9: self.config.crop_ultrawide_16_9,
+            encoder,
+            transition: self.config.transition,
+            transition_dur: self.config.transition_dur as f64,
+            outro_secs: self.config.outro_secs,
+            mute_game_audio: self.config.mute_game_audio,
+            music_path: self.music_path.clone(),
+            move_to_archive: self.config.move_to_archive,
+            output_label: label,
+        };
+
+        self.stitching = true;
+        self.stitch_progress = 0.0;
+        self.stitch_status = "Starting stitch...".to_string();
+        self.config.save();
+
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let res = run_stitch(&job, |pct, msg| {
+                let _ = tx.send(BgEvent::StitchProgress {
+                    pct,
+                    msg: msg.to_string(),
+                });
+            });
+            match res {
+                Ok(sr) => {
+                    let _ = tx.send(BgEvent::StitchFinished(Ok((
+                        sr.output_path,
+                        sr.archived_count,
+                        sr.archive_problems,
+                    ))));
+                }
+                Err(e) => {
+                    let _ = tx.send(BgEvent::StitchFinished(Err(e)));
+                }
+            }
+        });
+    }
+
+    fn render_music_tab(&mut self, ui: &mut egui::Ui) {
+        let stitcher_total = {
+            let segs = self.compute_effective_segments();
+            let n = segs.len();
+            let raw_sum: f64 = segs.iter().map(|(_, s, e)| (e - s).max(0.0)).sum();
+            let xfade_overlap = if self.config.transition.xfade_name().is_some() && n > 1 {
+                (n - 1) as f64 * (self.config.transition_dur as f64)
+            } else {
+                0.0
+            };
+            let total = (raw_sum - xfade_overlap).max(0.0) + if n > 0 { self.config.outro_secs as f64 } else { 0.0 };
+            if n > 0 && total > 0.0 { Some(total) } else { None }
+        };
+        let actions = self.music.ui(
+            ui,
+            &self.config.music_dir.clone(),
+            self.tools.ffplay.as_deref(),
+            self.tools.ffprobe.clone(),
+            self.tools.ffmpeg.clone(),
+            stitcher_total,
+        );
+        for a in actions {
+            match a {
+                crate::music_ui::MusicAction::Status(msg, err) => self.set_status(&msg, err),
+                crate::music_ui::MusicAction::UseInStitcher { path, analysis } => {
+                    self.music_path = Some(path.clone());
+                    self.music_analysis = None;
+                    self.tab = Tab::Stitcher;
+                    if let Some(a) = analysis {
+                        self.set_status(
+                            &format!(
+                                "Music set: {} ({:.1} BPM, {} beats)",
+                                path.file_name().and_then(|s| s.to_str()).unwrap_or("track"),
+                                a.bpm,
+                                a.beats.len()
+                            ),
+                            false,
+                        );
+                        self.music_analysis = Some(a);
+                    } else if let Some(ff) = self.tools.ffmpeg.clone() {
+                        self.music_analyzing = true;
+                        self.set_status("Music set. Analyzing BPM & beats...", false);
+                        let tx = self.tx.clone();
+                        let p = path.clone();
+                        std::thread::spawn(move || {
+                            let res = analyze_music_file(&ff, &p);
+                            let _ = tx.send(BgEvent::MusicAnalyzed { path: p, result: res });
+                        });
+                    } else {
+                        self.set_status("Music set.", false);
+                    }
+                }
+            }
+        }
+    }
+
+    fn record_thumb_saved(&mut self, saved_path: PathBuf, bytes: u64) {
+        let msg = format!("{} ({})", saved_path.display(), human_size(bytes));
+        self.thumb_save_result = Some((true, msg.clone()));
+        self.set_status(&format!("Saved thumbnail: {msg}"), false);
+        self.thumb_last_saved = Some(saved_path);
+        self.refresh_compiled();
+    }
+
+    fn record_thumb_save_failed(&mut self, err: &str) {
+        self.thumb_save_result = Some((false, err.to_string()));
+        self.set_status(&format!("Thumbnail save failed: {err}"), true);
+    }
+
+    fn save_thumbnail_as(&mut self) {
+        let Some(img) = self.thumb_rendered.clone() else {
+            self.record_thumb_save_failed("No thumbnail frame is loaded yet.");
+            return;
+        };
+        let stem = self
+            .thumb_video
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .unwrap_or("thumbnail");
+        let picked = rfd::FileDialog::new()
+            .set_title("Save thumbnail as")
+            .set_directory(&self.config.output_dir)
+            .set_file_name(format!("{stem}_thumb.jpg"))
+            .add_filter("JPEG image", &["jpg", "jpeg"])
+            .save_file();
+        let Some(mut dest) = picked else {
+            return;
+        };
+        if dest.extension().is_none() {
+            dest.set_extension("jpg");
+        }
+        match save_thumbnail_jpg_to(&img, &dest) {
+            Ok(bytes) => self.record_thumb_saved(dest, bytes),
+            Err(e) => self.record_thumb_save_failed(&e),
+        }
+    }
+
+    fn set_status(&mut self, msg: &str, is_err: bool) {
+        self.status_msg = msg.to_string();
+        self.status_is_err = is_err;
+    }
+
+    fn poll_events(&mut self, ctx: &egui::Context) {
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                BgEvent::EncoderDetected(enc) => {
+                    self.detected_encoder = enc;
+                }
+                BgEvent::ClipProbed { path, info } => {
+                    self.probing_paths.remove(&path);
+                    if let Some(c) = self.clips.iter_mut().find(|c| c.path == path) {
+                        c.duration = Some(info.duration);
+                        c.width = Some(info.width);
+                        c.height = Some(info.height);
+                    }
+                    if !self.ultrawide_hint_shown && is_ultrawide(info.width, info.height) {
+                        self.ultrawide_hint_shown = true;
+                    }
+                }
+                BgEvent::CompiledProbed {
+                    path,
+                    info,
+                    thumb_rgba,
+                } => {
+                    self.compiled_probing.remove(&path);
+                    if let Some(v) = self.compiled_videos.iter_mut().find(|v| v.path == path) {
+                        v.duration = Some(info.duration);
+                        v.width = Some(info.width);
+                        v.height = Some(info.height);
+                    }
+                    if let Some(rgba) = thumb_rgba {
+                        let tex = rgba_to_tex(ctx, &format!("comp_{}", path.display()), &rgba);
+                        self.compiled_thumbs.insert(path, tex);
+                    }
+                }
+                BgEvent::TrimProgress {
+                    done,
+                    total,
+                    path,
+                    range,
+                } => {
+                    if let Some(c) = self.clips.iter_mut().find(|c| c.path == path) {
+                        c.trim_range = Some(range);
+                    }
+                    self.set_status(
+                        &format!("Auto-trim scanned {done}/{total} clips..."),
+                        false,
+                    );
+                }
+                BgEvent::TrimFinished => {
+                    self.trim_scanning = false;
+                    self.set_status("Auto-trim scan complete!", false);
+                }
+                BgEvent::MusicAnalyzed { path, result } => {
+                    if self.music_path.as_ref() == Some(&path) {
+                        self.music_analyzing = false;
+                        match result {
+                            Ok(analysis) => {
+                                self.set_status(
+                                    &format!(
+                                        "Music analyzed: {:.1} BPM ({} beats)",
+                                        analysis.bpm,
+                                        analysis.beats.len()
+                                    ),
+                                    false,
+                                );
+                                self.music_analysis = Some(analysis);
+                            }
+                            Err(e) => {
+                                self.set_status(&format!("Music analysis failed: {e}"), true);
+                            }
+                        }
+                    }
+                }
+                BgEvent::StitchProgress { pct, msg } => {
+                    self.stitch_progress = pct;
+                    self.stitch_status = msg;
+                }
+                BgEvent::StitchFinished(res) => {
+                    self.stitching = false;
+                    match res {
+                        Ok((out_path, archived, probs)) => {
+                            self.stitch_progress = 1.0;
+                            let mut msg = format!(
+                                "Saved: {}",
+                                out_path
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("video.mp4")
+                            );
+                            if archived > 0 {
+                                msg.push_str(&format!(" | Moved {archived} clip(s) to archive"));
+                            }
+                            if !probs.is_empty() {
+                                msg.push_str(&format!(" | Archive warnings: {}", probs.join("; ")));
+                            }
+                            self.stitch_status = msg.clone();
+                            self.set_status(&msg, !probs.is_empty());
+                            self.last_output = Some(out_path);
+                            self.refresh_compiled();
+                            if archived > 0 {
+                                self.refresh_clips();
+                            }
+                        }
+                        Err(e) => {
+                            self.stitch_progress = 0.0;
+                            self.stitch_status = format!("Error: {e}");
+                            self.set_status(&format!("Stitch failed: {e}"), true);
+                        }
+                    }
+                }
+                BgEvent::ThumbVideoLoaded { path, info } => {
+                    if self.thumb_video.as_ref() == Some(&path) {
+                        self.thumb_time = (info.duration * 0.25).clamp(0.0, info.duration);
+                        self.thumb_info = Some(info);
+                    }
+                }
+                BgEvent::ThumbFrameLoaded {
+                    path,
+                    timestamp,
+                    rgba,
+                } => {
+                    if self.thumb_video.as_ref() == Some(&path) {
+                        self.thumb_time = timestamp;
+                        self.thumb_src_frame = Some(rgba);
+                        self.thumb_loading_frame = false;
+                        self.thumb_dirty = true;
+                        self.thumb_status = format!("Frame at {}", fmt_ts(timestamp));
+                    }
+                }
+                BgEvent::ThumbSampleLoaded {
+                    path,
+                    idx,
+                    timestamp,
+                    rgba,
+                } => {
+                    if self.thumb_video.as_ref() == Some(&path) && idx < self.thumb_samples.len() {
+                        let tex = rgba_to_tex(ctx, &format!("sample_{idx}"), &rgba);
+                        self.thumb_samples[idx] = Some((timestamp, tex));
+                    }
+                }
+                BgEvent::Error(e) => {
+                    self.thumb_loading_frame = false;
+                    self.set_status(&e, true);
+                }
+                BgEvent::OllamaProbe { models, manual } => {
+                    self.ollama_probing = false;
+                    match models {
+                        Ok(list) => {
+                            self.ollama_detected = Some(true);
+                            self.ollama_probe_msg = if list.is_empty() {
+                                "Ollama detected, but no models installed (run: ollama pull qwen2.5vl:7b)".to_string()
+                            } else {
+                                format!("Ollama detected: {} model(s)", list.len())
+                            };
+                            if self.config.ai_enabled && !list.is_empty() {
+                                let resolved = crate::ollama::resolve_model(&self.config.ollama_model, &list);
+                                if resolved != self.config.ollama_model {
+                                    self.config.ollama_model = resolved;
+                                    self.config.save();
+                                }
+                            }
+                            self.ollama_models = list;
+                        }
+                        Err(_) => {
+                            self.ollama_detected = Some(false);
+                            self.ollama_models.clear();
+                            self.ollama_probe_msg = "Ollama not detected".to_string();
+                            if self.config.ai_enabled && !manual {
+                                self.set_status("Ollama not detected — AI features off", false);
+                            }
+                        }
+                    }
+                }
+                BgEvent::AiBestFrame { path, result } => {
+                    self.ai_thumb_busy = false;
+                    self.ai_thumb_started = None;
+                    if self.thumb_video.as_ref() != Some(&path) {
+                        self.ai_thumb_status.clear();
+                    } else {
+                        match result {
+                            Ok(out) => {
+                                self.ai_thumb_err = false;
+                                self.ai_thumb_status = if out.reason.is_empty() {
+                                    format!("AI picked frame #{} at {}", out.best, fmt_ts(out.timestamp))
+                                } else {
+                                    format!("AI picked frame #{} at {}: {}", out.best, fmt_ts(out.timestamp), out.reason)
+                                };
+                                self.request_thumb_frame(out.timestamp);
+                            }
+                            Err(e) if e == "Cancelled." => {
+                                self.ai_thumb_err = false;
+                                self.ai_thumb_status = "AI best frame cancelled.".to_string();
+                            }
+                            Err(e) => {
+                                self.ai_thumb_err = true;
+                                self.ai_thumb_status = format!("AI best frame failed: {e}");
+                            }
+                        }
+                    }
+                }
+                BgEvent::AiSuggest { path, result } => {
+                    self.ai_thumb_busy = false;
+                    self.ai_thumb_started = None;
+                    if self.thumb_video.as_ref() == Some(&path) {
+                        match result {
+                            Ok(sug) => {
+                                self.ai_thumb_err = false;
+                                self.ai_lines = sug.thumb_lines;
+                                self.ai_title = sug.title;
+                                self.ai_tags = sug.tags;
+                                self.ai_thumb_status = "AI suggestions ready. Click a line to use it as Top Text.".to_string();
+                            }
+                            Err(e) if e == "Cancelled." => {
+                                self.ai_thumb_err = false;
+                                self.ai_thumb_status = "AI suggestions cancelled.".to_string();
+                            }
+                            Err(e) => {
+                                self.ai_thumb_err = true;
+                                self.ai_thumb_status = format!("AI suggestions failed: {e}");
+                            }
+                        }
+                    }
+                }
+                BgEvent::AiOrder(result) => {
+                    self.ai_opener_busy = false;
+                    self.ai_opener_started = None;
+                    match result {
+                        Ok(out) => {
+                            let before: Vec<PathBuf> = self.clips.iter().map(|c| c.path.clone()).collect();
+                            self.clips = crate::ollama::apply_clip_order(&self.clips, |c| c.path.clone(), &out.candidates, &out.order);
+                            let changed = before != self.clips.iter().map(|c| c.path.clone()).collect::<Vec<PathBuf>>();
+                            let seq = out.order.iter().map(|i| (i + 1).to_string()).collect::<Vec<_>>().join(" > ");
+                            let total_inc = self.clips.iter().filter(|c| c.included).count();
+                            let extra = if total_inc > out.candidates.len() {
+                                format!(" (ordered the first {} included clips; the other {} kept their places)", out.candidates.len(), total_inc - out.candidates.len())
+                            } else {
+                                String::new()
+                            };
+                            let fixed = if out.repaired { " (filled in clips the AI skipped)" } else { "" };
+                            self.ai_opener_err = false;
+                            let verb = if changed { "AI ordered clips" } else { "AI kept the current order" };
+                            self.ai_opener_status = if out.reason.is_empty() {
+                                format!("{verb}: {seq}{extra}{fixed}")
+                            } else {
+                                format!("{verb}: {seq}{extra}{fixed} - {}", out.reason)
+                            };
+                        }
+                        Err(e) if e == "Cancelled." => {
+                            self.ai_opener_err = false;
+                            self.ai_opener_status = "AI clip ordering cancelled.".to_string();
+                        }
+                        Err(e) => {
+                            self.ai_opener_err = true;
+                            self.ai_opener_status = format!("AI clip ordering failed: {e}");
+                        }
+                    }
+                }
+                BgEvent::AiOpener(result) => {
+                    self.ai_opener_busy = false;
+                    self.ai_opener_started = None;
+                    match result {
+                        Ok(out) => {
+                            let chosen = out.candidates.get(out.best.saturating_sub(1)).cloned();
+                            if let Some(chosen) = chosen {
+                                if let Some(pos) = self.clips.iter().position(|c| c.path == chosen) {
+                                    let clip = self.clips.remove(pos);
+                                    let name = clip.name.clone();
+                                    self.clips.insert(0, clip);
+                                    self.ai_opener_err = false;
+                                    let extra = if out.candidates.len() < self.clips.iter().filter(|c| c.included).count() {
+                                        format!(" (checked first {} included clips)", out.candidates.len())
+                                    } else {
+                                        String::new()
+                                    };
+                                    self.ai_opener_status = if out.reason.is_empty() {
+                                        format!("AI moved '{name}' to #1{extra}")
+                                    } else {
+                                        format!("AI moved '{name}' to #1{extra}: {}", out.reason)
+                                    };
+                                } else {
+                                    self.ai_opener_err = true;
+                                    self.ai_opener_status = "The chosen clip is no longer in the list.".to_string();
+                                }
+                            }
+                        }
+                        Err(e) if e == "Cancelled." => {
+                            self.ai_opener_err = false;
+                            self.ai_opener_status = "AI opener pick cancelled.".to_string();
+                        }
+                        Err(e) => {
+                            self.ai_opener_err = true;
+                            self.ai_opener_status = format!("AI opener pick failed: {e}");
+                        }
+                    }
+                }
+            }
+        }
+
+        if self.thumb_dirty {
+            self.thumb_dirty = false;
+            if let Some(ref src) = self.thumb_src_frame {
+                let rendered = render_thumbnail(src, &self.thumb_params);
+                let tex = rgba_to_tex(ctx, "thumb_preview", &rendered);
+                self.thumb_rendered = Some(rendered);
+                self.thumb_preview_tex = Some(tex);
+            }
+        }
+    }
+
+    fn render_top_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("CLIPFARM")
+                        .size(20.0)
+                        .strong()
+                        .color(ACCENT),
+                );
+                ui.separator();
+
+                for (t, label) in [
+                    (Tab::Stitcher, "Clip Stitcher"),
+                    (Tab::MyVideos, "My Videos"),
+                    (Tab::Thumbnail, "Thumbnail Maker"),
+                    (Tab::Music, "Music Library"),
+                ] {
+                    let selected = self.tab == t;
+                    let btn = egui::Button::new(
+                        RichText::new(label)
+                            .size(14.0)
+                            .strong()
+                            .color(if selected { Color32::BLACK } else { Color32::WHITE }),
+                    )
+                    .fill(if selected { ACCENT } else { PANEL_DARK });
+                    if ui.add(btn).clicked() {
+                        self.tab = t;
+                        if t == Tab::MyVideos {
+                            self.refresh_compiled();
+                        }
+                    }
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let settings_btn = egui::Button::new(if self.show_settings {
+                        "Hide Folders & Settings"
+                    } else {
+                        "Folders & Settings"
+                    });
+                    if ui.add(settings_btn).clicked() {
+                        self.show_settings = !self.show_settings;
+                    }
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!("GPU: {}", self.detected_encoder.display_label()))
+                            .size(12.0)
+                            .color(COLOR_OK),
+                    );
+                });
+            });
+            ui.add_space(4.0);
+
+            if !self.tools.ready() {
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(70, 30, 30))
+                    .inner_margin(8.0)
+                    .corner_radius(4.0)
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new("FFmpeg / ffprobe not found on PATH.")
+                                    .strong()
+                                    .color(COLOR_ERR),
+                            );
+                            ui.label("Install with: winget install Gyan.FFmpeg  — or locate ffmpeg.exe:");
+                            if ui.button("Locate ffmpeg.exe...").clicked() {
+                                if let Some(p) = rfd::FileDialog::new()
+                                    .set_title("Locate ffmpeg executable")
+                                    .add_filter("Executable", &["exe"])
+                                    .pick_file()
+                                {
+                                    self.config.ffmpeg_path = Some(p);
+                                    self.config.save();
+                                    self.rediscover_tools();
+                                    self.refresh_clips();
+                                    self.refresh_compiled();
+                                }
+                            }
+                        });
+                    });
+                ui.add_space(4.0);
+            }
+
+            if self.show_settings {
+                egui::Frame::new()
+                    .fill(PANEL_DARK)
+                    .inner_margin(8.0)
+                    .corner_radius(4.0)
+                    .show(ui, |ui| {
+                        egui::Grid::new("settings_grid")
+                            .num_columns(3)
+                            .spacing([8.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.label("Clips Folder:");
+                                ui.label(
+                                    RichText::new(self.config.clips_dir.display().to_string())
+                                        .monospace(),
+                                );
+                                if ui.button("Browse...").clicked() {
+                                    if let Some(d) = rfd::FileDialog::new()
+                                        .set_directory(&self.config.clips_dir)
+                                        .pick_folder()
+                                    {
+                                        self.config.clips_dir = d;
+                                        self.config.save();
+                                        self.refresh_clips();
+                                    }
+                                }
+                                ui.end_row();
+
+                                ui.label("Output Folder:");
+                                ui.label(
+                                    RichText::new(self.config.output_dir.display().to_string())
+                                        .monospace(),
+                                );
+                                if ui.button("Browse...").clicked() {
+                                    if let Some(d) = rfd::FileDialog::new()
+                                        .set_directory(&self.config.output_dir)
+                                        .pick_folder()
+                                    {
+                                        self.config.output_dir = d;
+                                        self.config.save();
+                                        self.refresh_compiled();
+                                    }
+                                }
+                                ui.end_row();
+
+                                ui.label("Archive Folder:");
+                                ui.label(
+                                    RichText::new(self.config.archive_dir.display().to_string())
+                                        .monospace(),
+                                );
+                                if ui.button("Browse...").clicked() {
+                                    if let Some(d) = rfd::FileDialog::new()
+                                        .set_directory(&self.config.archive_dir)
+                                        .pick_folder()
+                                    {
+                                        self.config.archive_dir = d;
+                                        self.config.save();
+                                    }
+                                }
+                                ui.end_row();
+
+                                ui.label("Music Folder:");
+                                ui.label(
+                                    RichText::new(self.config.music_dir.display().to_string())
+                                        .monospace(),
+                                );
+                                if ui.button("Browse...").clicked() {
+                                    if let Some(d) = rfd::FileDialog::new()
+                                        .set_directory(&self.config.music_dir)
+                                        .pick_folder()
+                                    {
+                                        self.config.music_dir = d;
+                                        self.config.save();
+                                        self.music.library_dir_scanned = None;
+                                        self.refresh_clips();
+                                    }
+                                }
+                                ui.end_row();
+
+                                ui.label("FFmpeg:");
+                                ui.label(
+                                    RichText::new(
+                                        self.tools
+                                            .ffmpeg
+                                            .as_ref()
+                                            .map(|p| p.display().to_string())
+                                            .unwrap_or_else(|| "Not found".to_string()),
+                                    )
+                                    .monospace()
+                                    .color(if self.tools.ffmpeg.is_some() {
+                                        COLOR_OK
+                                    } else {
+                                        COLOR_ERR
+                                    }),
+                                );
+                                if ui.button("Locate ffmpeg.exe...").clicked() {
+                                    if let Some(p) = rfd::FileDialog::new()
+                                        .set_title("Locate ffmpeg executable")
+                                        .add_filter("Executable", &["exe"])
+                                        .pick_file()
+                                    {
+                                        self.config.ffmpeg_path = Some(p);
+                                        self.config.save();
+                                        self.rediscover_tools();
+                                    }
+                                }
+                                ui.end_row();
+
+                                // Optional local AI (Ollama)
+                                ui.label("Local AI:");
+                                let mut ai_changed = false;
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .checkbox(&mut self.config.ai_enabled, "Enable Local AI (Ollama)")
+                                        .on_hover_text("Optional. Uses a local Ollama server for AI frame/title/opener picks. Leave off if you don't use Ollama.")
+                                        .changed()
+                                    {
+                                        ai_changed = true;
+                                        if self.config.ai_enabled {
+                                            self.probe_ollama(true);
+                                        }
+                                    }
+                                    match self.ollama_detected {
+                                        Some(true) => {
+                                            ui.label(RichText::new("●").color(COLOR_OK));
+                                            ui.label(RichText::new(&self.ollama_probe_msg).size(12.0).color(COLOR_OK));
+                                        }
+                                        Some(false) => {
+                                            ui.label(RichText::new("●").color(TEXT_MUTED));
+                                            ui.label(RichText::new("Ollama not detected").size(12.0).color(TEXT_MUTED));
+                                        }
+                                        None => {
+                                            ui.label(RichText::new("checking...").size(12.0).color(TEXT_MUTED));
+                                        }
+                                    }
+                                });
+                                if ai_changed {
+                                    self.config.save();
+                                }
+                                ui.end_row();
+
+                                if self.config.ai_enabled {
+                                    ui.label("Ollama URL:");
+                                    let url_edit = ui.add(
+                                        egui::TextEdit::singleline(&mut self.config.ollama_url)
+                                            .desired_width(320.0)
+                                            .hint_text(crate::ollama::DEFAULT_OLLAMA_URL),
+                                    );
+                                    if url_edit.lost_focus() {
+                                        self.config.save();
+                                        self.probe_ollama(true);
+                                    }
+                                    ui.end_row();
+
+                                    ui.label("Ollama Model:");
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.config.ollama_model)
+                                                .desired_width(200.0)
+                                                .hint_text(crate::ollama::DEFAULT_OLLAMA_MODEL),
+                                        )
+                                        .lost_focus()
+                                        .then(|| self.config.save());
+                                        if !self.ollama_models.is_empty() {
+                                            let mut chosen: Option<String> = None;
+                                            egui::ComboBox::from_id_salt("ollama_model_combo")
+                                                .selected_text(self.config.ollama_model.clone())
+                                                .width(200.0)
+                                                .show_ui(ui, |ui| {
+                                                    for m in &self.ollama_models {
+                                                        if ui
+                                                            .selectable_label(&self.config.ollama_model == m, m)
+                                                            .clicked()
+                                                        {
+                                                            chosen = Some(m.clone());
+                                                        }
+                                                    }
+                                                });
+                                            if let Some(m) = chosen {
+                                                self.config.ollama_model = m;
+                                                self.config.save();
+                                            }
+                                        }
+                                    });
+                                    if ui
+                                        .add_enabled(!self.ollama_probing, egui::Button::new("Refresh Models"))
+                                        .clicked()
+                                    {
+                                        self.probe_ollama(true);
+                                    }
+                                    ui.end_row();
+
+                                    ui.label("Channel / Vibe hint:");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.config.ai_vibe_hint)
+                                            .desired_width(420.0)
+                                            .hint_text("optional, e.g. fast-paced gaming highlights, funny hype hooks"),
+                                    )
+                                    .on_hover_text("Optional. Tell the AI your game, channel style or tone so its picks and text suggestions match.")
+                                    .lost_focus()
+                                    .then(|| self.config.save());
+                                    ui.end_row();
+
+                                    ui.label("");
+                                    ui.label(
+                                        RichText::new(
+                                            "AI runs locally through Ollama. If Ollama isn't running, AI buttons just show a short status.",
+                                        )
+                                        .size(11.0)
+                                        .color(TEXT_MUTED),
+                                    );
+                                    ui.label("");
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                ui.add_space(4.0);
+            }
+        });
+    }
+
+    fn render_ai_thumb_controls(&mut self, ui: &mut egui::Ui) {
+        ui.group(|ui| {
+            ui.label(RichText::new("Local AI (Ollama)").strong().color(ACCENT));
+            let ready = !self.ai_thumb_busy && self.thumb_video.is_some();
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(ready, egui::Button::new("AI Pick Best Frame"))
+                    .on_hover_text("Scans the whole video for peak-action moments (explosions, combat) and jumps to the best thumbnail frame")
+                    .clicked()
+                {
+                    self.start_ai_best_frame();
+                }
+                if ui
+                    .add_enabled(ready && self.thumb_src_frame.is_some(), egui::Button::new("AI Suggest Text & Title"))
+                    .on_hover_text("Suggests thumbnail text, a YouTube title and tags from the current frame")
+                    .clicked()
+                {
+                    self.start_ai_suggest();
+                }
+                if self.ai_thumb_busy {
+                    ui.spinner();
+                    ui.label(RichText::new(Self::ai_elapsed_label(self.ai_thumb_started)).size(12.0).color(TEXT_MUTED));
+                    if ui.button("Cancel").clicked() {
+                        self.ai_thumb_cancel.store(true, Ordering::Relaxed);
+                        self.ai_thumb_status = "Cancelling...".to_string();
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Vibe hint:").size(12.0).color(TEXT_MUTED));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.config.ai_vibe_hint)
+                        .desired_width(ui.available_width().max(160.0))
+                        .hint_text("optional, e.g. fast-paced gaming highlights, funny hype hooks"),
+                )
+                .on_hover_text("Optional. Steers the AI's tone, game and style. Saved in Folders & Settings.")
+                .lost_focus()
+                .then(|| self.config.save());
+            });
+            if self.ollama_detected == Some(false) && !self.ai_thumb_busy {
+                ui.label(RichText::new("Ollama not detected — start Ollama to use AI.").size(11.0).color(TEXT_MUTED));
+            }
+            if !self.ai_thumb_status.is_empty() {
+                ui.label(
+                    RichText::new(&self.ai_thumb_status)
+                        .size(12.0)
+                        .color(if self.ai_thumb_err { COLOR_ERR } else { COLOR_OK }),
+                );
+            }
+            if !self.ai_lines.is_empty() {
+                ui.add_space(4.0);
+                ui.label(RichText::new("Thumbnail text ideas (click to use):").size(12.0).color(TEXT_MUTED));
+                ui.horizontal_wrapped(|ui| {
+                    for line in self.ai_lines.clone() {
+                        if ui.button(&line).clicked() {
+                            self.thumb_params.top_text = line;
+                            self.thumb_dirty = true;
+                        }
+                    }
+                });
+            }
+            if !self.ai_title.is_empty() {
+                ui.add_space(4.0);
+                ui.label(RichText::new("YouTube title:").size(12.0).color(TEXT_MUTED));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(&self.ai_title).color(Color32::WHITE));
+                    if ui.small_button("Copy").clicked() {
+                        ui.ctx().copy_text(self.ai_title.clone());
+                        self.ai_thumb_status = "Title copied to clipboard.".to_string();
+                        self.ai_thumb_err = false;
+                    }
+                });
+            }
+            if !self.ai_tags.is_empty() {
+                ui.label(RichText::new("YouTube tags:").size(12.0).color(TEXT_MUTED));
+                ui.label(RichText::new(&self.ai_tags).size(12.0).color(Color32::WHITE));
+                if ui.small_button("Copy Tags").clicked() {
+                    ui.ctx().copy_text(self.ai_tags.clone());
+                    self.ai_thumb_status = "Tags copied to clipboard.".to_string();
+                    self.ai_thumb_err = false;
+                }
+            }
+        });
+        ui.add_space(8.0);
+    }
+
+    fn render_stitcher_tab(&mut self, ui: &mut egui::Ui) {
+        // Right side panel for Auto-trim, Transitions, Music & Export
+        egui::SidePanel::right("stitch_controls")
+            .resizable(true)
+            .default_width(340.0)
+            .min_width(300.0)
+            .show_inside(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    // 1. Auto-Trim Dead Areas
+                    ui.group(|ui| {
+                        ui.label(RichText::new("Auto-Trim Dead Areas").strong().color(ACCENT));
+                        ui.horizontal(|ui| {
+                            if ui
+                                .checkbox(&mut self.config.auto_trim_enabled, "Enable auto-trim")
+                                .changed()
+                            {
+                                self.config.save();
+                            }
+                            let scan_btn = ui.add_enabled(
+                                !self.trim_scanning && !self.stitching,
+                                egui::Button::new(if self.trim_scanning {
+                                    "Scanning..."
+                                } else {
+                                    "Scan Clips"
+                                }),
+                            );
+                            if scan_btn.clicked() {
+                                self.start_trim_scan();
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Padding (s):");
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut self.config.trim_pad_secs)
+                                        .range(0.0..=2.0)
+                                        .speed(0.05),
+                                )
+                                .changed()
+                            {
+                                self.config.save();
+                            }
+                            ui.label("Min kept (s):");
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut self.config.trim_min_secs)
+                                        .range(1.0..=10.0)
+                                        .speed(0.1),
+                                )
+                                .changed()
+                            {
+                                self.config.save();
+                            }
+                        });
+                    });
+
+                    ui.add_space(6.0);
+
+                    // 2. Transitions
+                    ui.group(|ui| {
+                        ui.label(RichText::new("Transitions").strong().color(ACCENT));
+                        egui::ComboBox::from_id_salt("transition_combo")
+                            .selected_text(self.config.transition.label())
+                            .width(260.0)
+                            .show_ui(ui, |ui| {
+                                for p in TransitionPreset::ALL {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.config.transition,
+                                            p,
+                                            p.label(),
+                                        )
+                                        .changed()
+                                    {
+                                        self.config.save();
+                                    }
+                                }
+                            });
+                        if self.config.transition != TransitionPreset::InstantCut {
+                            ui.horizontal(|ui| {
+                                ui.label("Duration:");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut self.config.transition_dur, 0.2..=1.0)
+                                            .suffix("s")
+                                            .fixed_decimals(2),
+                                    )
+                                    .changed()
+                                {
+                                    self.config.save();
+                                }
+                            });
+                        }
+                    });
+
+                    ui.add_space(6.0);
+
+                    // 3. Music & Beat-Sync
+                    ui.group(|ui| {
+                        ui.label(RichText::new("Music & Beat-Sync").strong().color(ACCENT));
+                        ui.horizontal(|ui| {
+                            if ui.button("Pick Music...").clicked() {
+                                self.pick_music();
+                            }
+                            if self.music_path.is_some() && ui.button("Clear").clicked() {
+                                self.music_path = None;
+                                self.music_analysis = None;
+                                self.config.snap_to_beats = false;
+                                self.config.save();
+                            }
+                        });
+                        if let Some(ref mp) = self.music_path {
+                            let fname = mp
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("music");
+                            ui.label(RichText::new(fname).strong());
+                            if self.music_analyzing {
+                                ui.label(RichText::new("Analyzing BPM & beats...").color(TEXT_MUTED));
+                            } else if let Some(ref ba) = self.music_analysis {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Detected: {:.1} BPM  |  {} beats",
+                                        ba.bpm,
+                                        ba.beats.len()
+                                    ))
+                                    .color(COLOR_OK),
+                                );
+                                if ui
+                                    .checkbox(
+                                        &mut self.config.snap_to_beats,
+                                        "Snap cuts to music beats",
+                                    )
+                                    .changed()
+                                {
+                                    self.config.save();
+                                }
+                            }
+                        } else {
+                            ui.label(RichText::new("No background music selected.").color(TEXT_MUTED));
+                        }
+                    });
+
+                    ui.add_space(6.0);
+
+                    // 4. Export Options
+                    ui.group(|ui| {
+                        ui.label(RichText::new("Export Settings").strong().color(ACCENT));
+                        ui.label("Output Preset:");
+                        egui::ComboBox::from_id_salt("preset_combo")
+                            .selected_text(self.config.output_preset.label())
+                            .width(260.0)
+                            .show_ui(ui, |ui| {
+                                for p in OutputPreset::ALL {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.config.output_preset,
+                                            p,
+                                            p.label(),
+                                        )
+                                        .changed()
+                                    {
+                                        self.config.save();
+                                    }
+                                }
+                            });
+
+                        if ui
+                            .checkbox(
+                                &mut self.config.crop_ultrawide_16_9,
+                                "Crop ultrawide (>16:9) to 16:9",
+                            )
+                            .changed()
+                        {
+                            self.config.save();
+                        }
+                        if self.ultrawide_hint_shown && !self.config.crop_ultrawide_16_9 {
+                            ui.label(
+                                RichText::new("Tip: Ultrawide clips detected — enable above for 16:9 YouTube.")
+                                    .size(11.0)
+                                    .color(ACCENT),
+                            );
+                        }
+
+                        ui.label("Encoder:");
+                        let enc_label = if self.config.encoder_choice == EncoderChoice::Auto {
+                            format!("Auto ({})", self.detected_encoder.display_label())
+                        } else {
+                            self.config.encoder_choice.label().to_string()
+                        };
+                        egui::ComboBox::from_id_salt("encoder_combo")
+                            .selected_text(enc_label)
+                            .width(260.0)
+                            .show_ui(ui, |ui| {
+                                for e in EncoderChoice::ALL {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.config.encoder_choice,
+                                            e,
+                                            e.label(),
+                                        )
+                                        .changed()
+                                    {
+                                        self.config.save();
+                                    }
+                                }
+                            });
+
+                        ui.horizontal(|ui| {
+                            ui.label("Black screen outro (s):");
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut self.config.outro_secs)
+                                        .range(0..=60),
+                                )
+                                .changed()
+                            {
+                                self.config.save();
+                            }
+                        });
+
+                        if ui
+                            .checkbox(&mut self.config.mute_game_audio, "Mute game audio")
+                            .changed()
+                        {
+                            self.config.save();
+                        }
+                        if ui
+                            .checkbox(
+                                &mut self.config.move_to_archive,
+                                "Move used clips to archive after stitching",
+                            )
+                            .changed()
+                        {
+                            self.config.save();
+                        }
+                    });
+
+                    ui.add_space(10.0);
+
+                    // Stitch button + progress
+                    let stitch_btn = egui::Button::new(
+                        RichText::new(if self.stitching {
+                            "STITCHING..."
+                        } else {
+                            "STITCH VIDEO"
+                        })
+                        .size(16.0)
+                        .strong()
+                        .color(Color32::BLACK),
+                    )
+                    .fill(ACCENT)
+                    .min_size(Vec2::new(ui.available_width(), 38.0));
+
+                    if ui
+                        .add_enabled(!self.stitching && self.tools.ready(), stitch_btn)
+                        .clicked()
+                    {
+                        self.start_stitch();
+                    }
+
+                    if self.stitching || self.stitch_progress > 0.0 {
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::ProgressBar::new(self.stitch_progress)
+                                .show_percentage()
+                                .animate(self.stitching),
+                        );
+                    }
+                    if !self.stitch_status.is_empty() {
+                        ui.label(RichText::new(&self.stitch_status).size(12.0));
+                    }
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Open Output Folder").clicked() {
+                            open_folder_in_explorer(&self.config.output_dir);
+                        }
+                        if let Some(ref last) = self.last_output {
+                            if ui.button("Reveal Last Video").clicked() {
+                                reveal_file_in_explorer(last);
+                            }
+                        }
+                    });
+                });
+            });
+
+        // Main left panel: Folder selector + Clip list
+        egui::CentralPanel::default().show_inside(ui, |ui| {
+            // Top controls row
+            ui.horizontal_wrapped(|ui| {
+                if !self.subfolders.is_empty() {
+                    ui.label("Folder:");
+                    let mut folder_changed = false;
+                    egui::ComboBox::from_id_salt("folder_combo")
+                        .selected_text(&self.selected_folder)
+                        .width(210.0)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_value(
+                                    &mut self.selected_folder,
+                                    ALL_CLIPS_LABEL.to_string(),
+                                    ALL_CLIPS_LABEL,
+                                )
+                                .changed()
+                            {
+                                folder_changed = true;
+                            }
+                            if ui
+                                .selectable_value(
+                                    &mut self.selected_folder,
+                                    TOP_LEVEL_LABEL.to_string(),
+                                    TOP_LEVEL_LABEL,
+                                )
+                                .changed()
+                            {
+                                folder_changed = true;
+                            }
+                            ui.separator();
+                            for sub in &self.subfolders {
+                                if ui
+                                    .selectable_value(&mut self.selected_folder, sub.clone(), sub)
+                                    .changed()
+                                {
+                                    folder_changed = true;
+                                }
+                            }
+                        });
+                    if folder_changed {
+                        self.refresh_clips();
+                    }
+                } else {
+                    ui.label(
+                        RichText::new(format!("Clips: {}", self.config.clips_dir.display()))
+                            .color(TEXT_MUTED),
+                    );
+                }
+
+                if ui.button("Refresh").clicked() {
+                    self.refresh_clips();
+                }
+                if ui.button("Add Clips...").clicked() {
+                    if let Some(files) = rfd::FileDialog::new()
+                        .set_title("Add video clips")
+                        .set_directory(&self.config.clips_dir)
+                        .add_filter("Video files", &["mp4", "mkv", "mov"])
+                        .pick_files()
+                    {
+                        for p in files {
+                            if !self.clips.iter().any(|c| c.path == p) {
+                                let meta = std::fs::metadata(&p).ok();
+                                let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                                let mtime = meta
+                                    .and_then(|m| m.modified().ok())
+                                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                                let name = p
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("clip.mp4")
+                                    .to_string();
+                                self.clips.push(ClipEntry {
+                                    path: p,
+                                    name,
+                                    subfolder: String::new(),
+                                    size,
+                                    mtime,
+                                    included: true,
+                                    duration: None,
+                                    width: None,
+                                    height: None,
+                                    trim_range: None,
+                                });
+                            }
+                        }
+                        self.spawn_clip_probes();
+                    }
+                }
+            });
+
+            ui.add_space(4.0);
+
+            // Bulk & Auto-order row
+            let segs = self.compute_effective_segments();
+            let included_count = segs.len();
+            let total_secs: f64 = {
+                let raw_sum: f64 = segs.iter().map(|(_, s, e)| (e - s).max(0.0)).sum();
+                let xfade_overlap = if self.config.transition.xfade_name().is_some() && included_count > 1 {
+                    (included_count - 1) as f64 * (self.config.transition_dur as f64)
+                } else {
+                    0.0
+                };
+                (raw_sum - xfade_overlap).max(0.0) + self.config.outro_secs as f64
+            };
+
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Include All").clicked() {
+                    for c in &mut self.clips {
+                        c.included = true;
+                    }
+                }
+                if ui.button("Include None").clicked() {
+                    for c in &mut self.clips {
+                        c.included = false;
+                    }
+                }
+                ui.menu_button("Auto-order v", |ui| {
+                    for preset in AutoOrderPreset::ALL {
+                        if ui.button(preset.label()).clicked() {
+                            apply_auto_order(&mut self.clips, preset);
+                            self.set_status(&format!("Reordered: {}", preset.label()), false);
+                            ui.close_menu();
+                        }
+                    }
+                });
+                if self.ai_on() {
+                    let n_inc = self.clips.iter().filter(|c| c.included).count();
+                    if ui
+                        .add_enabled(
+                            !self.ai_opener_busy && !self.stitching && n_inc >= 2,
+                            egui::Button::new(if self.ai_opener_busy { "AI thinking..." } else { "AI Pick Opener Hook" }),
+                        )
+                        .on_hover_text("Local AI finds the peak-action moment in each included clip (up to 8) and moves the strongest opener to #1")
+                        .clicked()
+                    {
+                        self.start_ai_opener();
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.ai_opener_busy && !self.stitching && n_inc >= 2,
+                            egui::Button::new("AI Order Clips"),
+                        )
+                        .on_hover_text("Local AI looks at the peak moment of each included clip (up to 12) and reorders them for pacing: strong opener, escalating middle, biggest finale. Excluded clips stay put.")
+                        .clicked()
+                    {
+                        self.start_ai_order();
+                    }
+                    if self.ai_opener_busy {
+                        ui.spinner();
+                        ui.label(RichText::new(Self::ai_elapsed_label(self.ai_opener_started)).size(12.0).color(TEXT_MUTED));
+                        if ui.button("Cancel").clicked() {
+                            self.ai_opener_cancel.store(true, Ordering::Relaxed);
+                            self.ai_opener_status = "Cancelling...".to_string();
+                        }
+                    }
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{included_count}/{} clips  |  Est. Total: {}",
+                            self.clips.len(),
+                            fmt_total_dur(total_secs)
+                        ))
+                        .strong()
+                        .color(ACCENT),
+                    );
+                });
+            });
+
+            if self.ai_on() && !self.ai_opener_status.is_empty() {
+                ui.label(
+                    RichText::new(&self.ai_opener_status)
+                        .size(12.0)
+                        .color(if self.ai_opener_err { COLOR_ERR } else { COLOR_OK }),
+                );
+            }
+
+            ui.separator();
+
+            // Scrollable clip list
+            let mut move_up: Option<usize> = None;
+            let mut move_down: Option<usize> = None;
+            let mut play_path: Option<PathBuf> = None;
+            let mut thumb_path: Option<PathBuf> = None;
+            let auto_trim_on = self.config.auto_trim_enabled;
+
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                if self.clips.is_empty() {
+                    ui.add_space(20.0);
+                    ui.label(
+                        RichText::new("No video clips found in this folder. Use 'Folders & Settings' or 'Add Clips...'.")
+                            .color(TEXT_MUTED),
+                    );
+                }
+
+                let count = self.clips.len();
+                for idx in 0..count {
+                    let clip = &mut self.clips[idx];
+                    let row_bg = if idx % 2 == 0 {
+                        Color32::from_rgb(28, 28, 34)
+                    } else {
+                        Color32::from_rgb(33, 33, 40)
+                    };
+                    egui::Frame::new()
+                        .fill(row_bg)
+                        .inner_margin(egui::Margin::symmetric(6, 4))
+                        .corner_radius(3.0)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut clip.included, "");
+
+                                if ui
+                                    .add_enabled(idx > 0, egui::Button::new("^").small())
+                                    .on_hover_text("Move Up")
+                                    .clicked()
+                                {
+                                    move_up = Some(idx);
+                                }
+                                if ui
+                                    .add_enabled(idx + 1 < count, egui::Button::new("v").small())
+                                    .on_hover_text("Move Down")
+                                    .clicked()
+                                {
+                                    move_down = Some(idx);
+                                }
+
+                                let name_color = if clip.included {
+                                    Color32::WHITE
+                                } else {
+                                    TEXT_MUTED
+                                };
+                                ui.label(RichText::new(&clip.name).color(name_color));
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("Thumb").clicked() {
+                                            thumb_path = Some(clip.path.clone());
+                                        }
+                                        if ui.small_button("Play").clicked() {
+                                            play_path = Some(clip.path.clone());
+                                        }
+                                        ui.label(
+                                            RichText::new(human_size(clip.size))
+                                                .size(11.0)
+                                                .color(TEXT_MUTED),
+                                        );
+                                        let dur_str = match (clip.duration, clip.trim_range) {
+                                            (Some(orig), Some((s, e))) if auto_trim_on => {
+                                                format!("{} -> {}", fmt_dur(orig), fmt_dur(e - s))
+                                            }
+                                            (Some(orig), _) => fmt_dur(orig),
+                                            (None, _) => "...".to_string(),
+                                        };
+                                        ui.label(
+                                            RichText::new(dur_str)
+                                                .monospace()
+                                                .size(12.0)
+                                                .color(if auto_trim_on && clip.trim_range.is_some() {
+                                                    COLOR_OK
+                                                } else {
+                                                    Color32::LIGHT_GRAY
+                                                }),
+                                        );
+                                    },
+                                );
+                            });
+                        });
+                    ui.add_space(2.0);
+                }
+            });
+
+            if let Some(i) = move_up {
+                self.clips.swap(i, i - 1);
+            }
+            if let Some(i) = move_down {
+                self.clips.swap(i, i + 1);
+            }
+            if let Some(p) = play_path {
+                if let Err(e) = play_video(self.tools.ffplay.as_deref(), &p) {
+                    self.set_status(&e, true);
+                }
+            }
+            if let Some(p) = thumb_path {
+                self.open_in_thumbnail_maker(p);
+            }
+        });
+    }
+
+    fn render_my_videos_tab(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "Output Folder: {}",
+                    self.config.output_dir.display()
+                ))
+                .strong(),
+            );
+            if ui.button("Refresh").clicked() {
+                self.refresh_compiled();
+            }
+            if ui.button("Browse Any Video...").clicked() {
+                if let Some(p) = rfd::FileDialog::new()
+                    .set_title("Open any video for Thumbnail Maker")
+                    .set_directory(&self.config.output_dir)
+                    .add_filter("Video files", &["mp4", "mkv", "mov"])
+                    .pick_file()
+                {
+                    self.open_in_thumbnail_maker(p);
+                }
+            }
+            if ui.button("Open Output Folder").clicked() {
+                open_folder_in_explorer(&self.config.output_dir);
+            }
+        });
+        ui.separator();
+
+        let mut play_path: Option<PathBuf> = None;
+        let mut make_thumb_path: Option<PathBuf> = None;
+        let mut reveal_path: Option<PathBuf> = None;
+
+            // Saved thumbnail JPGs in the output folder
+            ui.add_space(10.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Saved Thumbnails ({}) in {}",
+                        self.saved_thumbs.len(),
+                        self.config.output_dir.display()
+                    ))
+                    .size(15.0)
+                    .strong()
+                    .color(ACCENT),
+                );
+            });
+            if self.saved_thumbs.is_empty() {
+                ui.label(
+                    RichText::new("No saved thumbnails yet. Use the Thumbnail Maker tab and click SAVE THUMBNAIL.")
+                        .color(TEXT_MUTED),
+                );
+            }
+            let mut open_img: Option<PathBuf> = None;
+            let mut reveal_img: Option<PathBuf> = None;
+            let saved_list = self.saved_thumbs.clone();
+            egui::ScrollArea::horizontal()
+                .id_salt("saved_thumbs_row")
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for t in &saved_list {
+                            if !self.saved_thumb_tex.contains_key(&t.path) {
+                                if let Ok(img) = image::open(&t.path) {
+                                    let rgba = img.to_rgba8();
+                                    let tex = rgba_to_tex(ui.ctx(), &format!("saved_{}", t.path.display()), &rgba);
+                                    self.saved_thumb_tex.insert(t.path.clone(), tex);
+                                }
+                            }
+                            egui::Frame::new()
+                                .fill(PANEL_DARK)
+                                .inner_margin(6.0)
+                                .corner_radius(4.0)
+                                .show(ui, |ui| {
+                                    ui.vertical(|ui| {
+                                        if let Some(tex) = self.saved_thumb_tex.get(&t.path) {
+                                            let r = ui.add(egui::Image::new((tex.id(), Vec2::new(192.0, 108.0))).sense(egui::Sense::click()));
+                                            if r.on_hover_text("Click to open").clicked() {
+                                                open_img = Some(t.path.clone());
+                                            }
+                                        }
+                                        ui.label(RichText::new(&t.name).size(11.0));
+                                        ui.label(
+                                            RichText::new(format!("{}  |  {}", human_size(t.size), fmt_mtime(t.mtime)))
+                                                .size(10.0)
+                                                .color(TEXT_MUTED),
+                                        );
+                                        ui.horizontal(|ui| {
+                                            if ui.small_button("Open").clicked() {
+                                                open_img = Some(t.path.clone());
+                                            }
+                                            if ui.small_button("Show in Explorer").clicked() {
+                                                reveal_img = Some(t.path.clone());
+                                            }
+                                        });
+                                    });
+                                });
+                        }
+                    });
+                });
+            if let Some(p) = open_img {
+                open_with_default(&p);
+            }
+            if let Some(p) = reveal_img {
+                reveal_file_in_explorer(&p);
+            }
+
+        ui.add_space(8.0);
+        ui.separator();
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            if self.compiled_videos.is_empty() {
+                ui.add_space(20.0);
+                ui.label(
+                    RichText::new("No compiled videos found yet. Stitch a video or click 'Browse Any Video...' to make a thumbnail.")
+                        .color(TEXT_MUTED),
+                );
+                return;
+            }
+
+            for v in &self.compiled_videos {
+                egui::Frame::new()
+                    .fill(PANEL_DARK)
+                    .inner_margin(8.0)
+                    .corner_radius(5.0)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if let Some(tex) = self.compiled_thumbs.get(&v.path) {
+                                ui.image((tex.id(), Vec2::new(160.0, 90.0)));
+                            } else {
+                                let (rect, _) =
+                                    ui.allocate_exact_size(Vec2::new(160.0, 90.0), egui::Sense::hover());
+                                ui.painter().rect_filled(rect, 3.0, BG_DARK);
+                                ui.painter().text(
+                                    rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "Loading...",
+                                    egui::FontId::proportional(12.0),
+                                    TEXT_MUTED,
+                                );
+                            }
+
+                            ui.add_space(8.0);
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(&v.name).size(15.0).strong());
+                                let res_str = match (v.width, v.height) {
+                                    (Some(w), Some(h)) if w > 0 => format!("{w}x{h}"),
+                                    _ => "...".to_string(),
+                                };
+                                let dur_str = v
+                                    .duration
+                                    .map(fmt_dur)
+                                    .unwrap_or_else(|| "...".to_string());
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Duration: {dur_str}  |  Resolution: {res_str}  |  Size: {}  |  Modified: {}",
+                                        human_size(v.size),
+                                        fmt_mtime(v.mtime)
+                                    ))
+                                    .size(12.0)
+                                    .color(TEXT_MUTED),
+                                );
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    if ui.button("Play").clicked() {
+                                        play_path = Some(v.path.clone());
+                                    }
+                                    let thumb_btn = egui::Button::new(
+                                        RichText::new("Make Thumbnail").strong().color(Color32::BLACK),
+                                    )
+                                    .fill(ACCENT);
+                                    if ui.add(thumb_btn).clicked() {
+                                        make_thumb_path = Some(v.path.clone());
+                                    }
+                                    if ui.button("Show in Explorer").clicked() {
+                                        reveal_path = Some(v.path.clone());
+                                    }
+                                });
+                            });
+                        });
+                    });
+                ui.add_space(6.0);
+            }
+        });
+
+        if let Some(p) = play_path {
+            if let Err(e) = play_video(self.tools.ffplay.as_deref(), &p) {
+                self.set_status(&e, true);
+            }
+        }
+        if let Some(p) = make_thumb_path {
+            self.open_in_thumbnail_maker(p);
+        }
+        if let Some(p) = reveal_path {
+            reveal_file_in_explorer(&p);
+        }
+    }
+
+    fn render_thumbnail_tab(&mut self, ui: &mut egui::Ui) {
+        // Right controls panel
+        egui::SidePanel::right("thumb_controls")
+            .resizable(true)
+            .default_width(330.0)
+            .min_width(290.0)
+            .show_inside(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    if self.ai_on() {
+                        self.render_ai_thumb_controls(ui);
+                    }
+                    ui.label(RichText::new("Thumbnail Text & Style").strong().color(ACCENT));
+                    ui.add_space(4.0);
+
+                    ui.label("Top Text:");
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.thumb_params.top_text)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("e.g. CLUTCH VICTORY"),
+                        )
+                        .changed()
+                    {
+                        self.thumb_dirty = true;
+                    }
+
+                    ui.label("Bottom Text (optional):");
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.thumb_params.bottom_text)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("e.g. ZERO SURVIVORS"),
+                        )
+                        .changed()
+                    {
+                        self.thumb_dirty = true;
+                    }
+
+                    if ui
+                        .checkbox(&mut self.thumb_params.all_caps, "ALL CAPS")
+                        .changed()
+                    {
+                        self.thumb_dirty = true;
+                    }
+
+                    ui.add_space(4.0);
+                    ui.label("Font:");
+                    let cur_font_name = self
+                        .fonts
+                        .get(self.selected_font_idx)
+                        .map(|f| f.name.as_str())
+                        .unwrap_or("No fonts found");
+                    egui::ComboBox::from_id_salt("font_combo")
+                        .selected_text(cur_font_name)
+                        .width(260.0)
+                        .show_ui(ui, |ui| {
+                            for (i, f) in self.fonts.iter().enumerate() {
+                                if ui
+                                    .selectable_value(&mut self.selected_font_idx, i, &f.name)
+                                    .changed()
+                                {
+                                    self.thumb_params.font_path = Some(f.path.clone());
+                                    self.thumb_dirty = true;
+                                }
+                            }
+                        });
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Top Size:");
+                        if ui
+                            .add(egui::Slider::new(&mut self.thumb_params.top_size, 40.0..=180.0))
+                            .changed()
+                        {
+                            self.thumb_dirty = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Bottom Size:");
+                        if ui
+                            .add(egui::Slider::new(&mut self.thumb_params.bottom_size, 32.0..=150.0))
+                            .changed()
+                        {
+                            self.thumb_dirty = true;
+                        }
+                    });
+
+                    ui.add_space(4.0);
+                    ui.label("Text Color:");
+                    ui.horizontal_wrapped(|ui| {
+                        for &(name, rgb) in &TEXT_COLORS {
+                            let c = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                            let selected = self.thumb_params.color_rgb == rgb;
+                            let btn = egui::Button::new(
+                                RichText::new(name)
+                                    .size(11.0)
+                                    .color(if rgb[0] > 180 && rgb[1] > 180 {
+                                        Color32::BLACK
+                                    } else {
+                                        Color32::WHITE
+                                    }),
+                            )
+                            .fill(c)
+                            .stroke(if selected {
+                                egui::Stroke::new(2.5, Color32::WHITE)
+                            } else {
+                                egui::Stroke::NONE
+                            });
+                            if ui.add(btn).clicked() {
+                                self.thumb_params.color_rgb = rgb;
+                                self.thumb_dirty = true;
+                            }
+                        }
+                    });
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Outline / Shadow:");
+                        if ui
+                            .add(egui::Slider::new(&mut self.thumb_params.outline_px, 0..=14))
+                            .changed()
+                        {
+                            self.thumb_dirty = true;
+                        }
+                    });
+
+                    if ui
+                        .checkbox(
+                            &mut self.thumb_params.auto_enhance,
+                            "Auto-enhance (contrast, color & text fade)",
+                        )
+                        .changed()
+                    {
+                        self.thumb_dirty = true;
+                    }
+
+                    ui.add_space(6.0);
+                    let src_is_uw = self
+                        .thumb_src_frame
+                        .as_ref()
+                        .map(|f| is_ultrawide(f.width(), f.height()))
+                        .unwrap_or(false);
+                    ui.label(RichText::new("16:9 Crop Pan (Ultrawide):").strong());
+                    ui.add_enabled_ui(src_is_uw, |ui| {
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut self.thumb_params.crop_pan, -1.0..=1.0)
+                                    .text("L <-> R"),
+                            )
+                            .changed()
+                        {
+                            self.thumb_dirty = true;
+                        }
+                    });
+                    if !src_is_uw && self.thumb_src_frame.is_some() {
+                        ui.label(
+                            RichText::new("Source is already 16:9 or narrower (pan not needed).")
+                                .size(11.0)
+                                .color(TEXT_MUTED),
+                        );
+                    }
+
+                    ui.add_space(12.0);
+                    let save_btn = egui::Button::new(
+                        RichText::new("SAVE THUMBNAIL (1280x720 JPG)")
+                            .size(14.0)
+                            .strong()
+                            .color(Color32::BLACK),
+                    )
+                    .fill(ACCENT)
+                    .min_size(Vec2::new(ui.available_width(), 36.0));
+
+                    if ui
+                        .add_enabled(self.thumb_rendered.is_some(), save_btn)
+                        .clicked()
+                    {
+                        if let Some(ref img) = self.thumb_rendered {
+                            let stem = self
+                                .thumb_video
+                                .as_ref()
+                                .and_then(|p| p.file_stem())
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("thumbnail");
+                            match save_thumbnail_jpg(img, &self.config.output_dir, stem) {
+                                Ok((saved_path, bytes)) => {
+                                    self.record_thumb_saved(saved_path, bytes)
+                                }
+                                Err(e) => self.record_thumb_save_failed(&e),
+                            }
+                        }
+                    }
+
+                    ui.label(
+                        RichText::new(format!(
+                            "Saves to: {}",
+                            self.config.output_dir.display()
+                        ))
+                        .size(11.0)
+                        .color(TEXT_MUTED),
+                    );
+                    let save_as = egui::Button::new("Save As...")
+                        .min_size(Vec2::new(ui.available_width(), 26.0));
+                    if ui
+                        .add_enabled(self.thumb_rendered.is_some(), save_as)
+                        .on_hover_text("Choose exactly where to save this thumbnail")
+                        .clicked()
+                    {
+                        self.save_thumbnail_as();
+                    }
+                    if self.thumb_rendered.is_none() {
+                        ui.label(
+                            RichText::new("Load a video and wait for a frame before saving.")
+                                .size(11.0)
+                                .color(TEXT_MUTED),
+                        );
+                    }
+
+                    if !self.thumb_status.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(&self.thumb_status).size(12.0).color(TEXT_MUTED));
+                    }
+
+                    if let Some((ok, msg)) = self.thumb_save_result.clone() {
+                        ui.add_space(6.0);
+                        let (fill, fg) = if ok {
+                            (Color32::from_rgb(24, 64, 38), COLOR_OK)
+                        } else {
+                            (Color32::from_rgb(78, 28, 28), COLOR_ERR)
+                        };
+                        egui::Frame::new()
+                            .fill(fill)
+                            .inner_margin(8.0)
+                            .corner_radius(4.0)
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(if ok { "SAVED" } else { "SAVE FAILED" }).strong().color(fg));
+                                ui.label(RichText::new(&msg).color(Color32::WHITE));
+                            });
+                    }
+                    if let Some(ref saved) = self.thumb_last_saved.clone() {
+                        ui.horizontal(|ui| {
+                            if ui.button("Show in Explorer").clicked() {
+                                reveal_file_in_explorer(saved);
+                            }
+                            if ui.button("Open Image").clicked() {
+                                open_with_default(saved);
+                            }
+                        });
+                    }
+                });
+            });
+
+        // Main left panel: Video selector, live preview, timeline & 6 sample frames
+        egui::CentralPanel::default().show_inside(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("Browse Video...").clicked() {
+                    if let Some(p) = rfd::FileDialog::new()
+                        .set_title("Choose video for thumbnail")
+                        .set_directory(&self.config.output_dir)
+                        .add_filter("Video files", &["mp4", "mkv", "mov"])
+                        .pick_file()
+                    {
+                        self.load_thumbnail_video(p);
+                    }
+                }
+                if let Some(ref vp) = self.thumb_video {
+                    ui.label(
+                        RichText::new(
+                            vp.file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("video"),
+                        )
+                        .strong(),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new("Pick any clip, compiled video, or click 'Browse Video...'")
+                            .color(TEXT_MUTED),
+                    );
+                }
+            });
+            ui.separator();
+
+            // Preview area (16:9 fit)
+            let avail_w = ui.available_width().max(320.0);
+            let max_h = (ui.available_height() - 190.0).max(200.0);
+            let preview_w = avail_w.min(max_h * 16.0 / 9.0);
+            let preview_h = preview_w * 9.0 / 16.0;
+
+            if let Some(ref tex) = self.thumb_preview_tex {
+                ui.image((tex.id(), Vec2::new(preview_w, preview_h)));
+            } else {
+                let (rect, _) =
+                    ui.allocate_exact_size(Vec2::new(preview_w, preview_h), egui::Sense::hover());
+                ui.painter().rect_filled(rect, 4.0, PANEL_DARK);
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    if self.thumb_loading_frame {
+                        "Extracting frame..."
+                    } else {
+                        "No video loaded"
+                    },
+                    egui::FontId::proportional(16.0),
+                    TEXT_MUTED,
+                );
+            }
+
+            ui.add_space(6.0);
+
+            // Timeline scrubber + fine-step buttons
+            if let Some(ref info) = self.thumb_info.clone() {
+                let max_t = (info.duration - 0.05).max(0.1);
+                let mut t = self.thumb_time;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(fmt_ts(t)).monospace());
+                    let slider = ui.add(
+                        egui::Slider::new(&mut t, 0.0..=max_t)
+                            .show_value(false)
+                            .trailing_fill(true),
+                    );
+                    if slider.drag_stopped() || (slider.changed() && !slider.dragged()) {
+                        self.request_thumb_frame(t);
+                    } else if slider.changed() {
+                        self.thumb_time = t;
+                    }
+                    ui.label(RichText::new(fmt_ts(info.duration)).monospace().color(TEXT_MUTED));
+                });
+
+                ui.horizontal(|ui| {
+                    for delta in [-5.0, -1.0, -0.2, 0.2, 1.0, 5.0] {
+                        let lbl = if delta > 0.0 {
+                            format!("+{delta}s")
+                        } else {
+                            format!("{delta}s")
+                        };
+                        if ui.button(lbl).clicked() {
+                            self.request_thumb_frame(self.thumb_time + delta);
+                        }
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.label(RichText::new("Sample Frames (click to jump):").size(12.0).color(TEXT_MUTED));
+                let mut jump_to: Option<f64> = None;
+                ui.horizontal(|ui| {
+                    let sw = ((ui.available_width() - 40.0) / 6.0).clamp(70.0, 140.0);
+                    let sh = sw * 9.0 / 16.0;
+                    for slot in &self.thumb_samples {
+                        if let Some((ts, tex)) = slot {
+                            let img_btn = egui::ImageButton::new((tex.id(), Vec2::new(sw, sh)));
+                            if ui
+                                .add(img_btn)
+                                .on_hover_text(format!("Jump to {}", fmt_ts(*ts)))
+                                .clicked()
+                            {
+                                jump_to = Some(*ts);
+                            }
+                        } else {
+                            let (rect, _) =
+                                ui.allocate_exact_size(Vec2::new(sw, sh), egui::Sense::hover());
+                            ui.painter().rect_filled(rect, 2.0, PANEL_DARK);
+                        }
+                    }
+                });
+                if let Some(ts) = jump_to {
+                    self.request_thumb_frame(ts);
+                }
+            }
+        });
+    }
+}
+
+impl eframe::App for ClipFarmApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_events(ctx);
+
+        // Keep repainting smoothly while background jobs are running
+        if self.stitching
+            || self.trim_scanning
+            || self.music_analyzing
+            || !self.probing_paths.is_empty()
+            || !self.compiled_probing.is_empty()
+            || self.thumb_loading_frame
+            || self.music.busy()
+            || self.ollama_probing
+            || self.ai_thumb_busy
+            || self.ai_opener_busy
+        {
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        }
+
+        self.render_top_bar(ctx);
+
+        egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(&self.status_msg)
+                        .size(12.0)
+                        .color(if self.status_is_err { COLOR_ERR } else { TEXT_MUTED }),
+                );
+            });
+        });
+
+        egui::CentralPanel::default().show(ctx, |ui| match self.tab {
+            Tab::Stitcher => self.render_stitcher_tab(ui),
+            Tab::MyVideos => self.render_my_videos_tab(ui),
+            Tab::Thumbnail => self.render_thumbnail_tab(ui),
+            Tab::Music => self.render_music_tab(ui),
+        });
+    }
+}
+
+fn rgba_to_tex(ctx: &egui::Context, name: &str, img: &RgbaImage) -> TextureHandle {
+    let size = [img.width() as usize, img.height() as usize];
+    let color_img = ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+    ctx.load_texture(name, color_img, TextureOptions::LINEAR)
+}
+
+fn apply_theme(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = BG_DARK;
+    visuals.window_fill = BG_DARK;
+    visuals.extreme_bg_color = Color32::from_rgb(16, 16, 20);
+    visuals.selection.bg_fill = ACCENT;
+    visuals.selection.stroke = egui::Stroke::new(1.0, Color32::BLACK);
+    visuals.widgets.active.bg_fill = ACCENT;
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, ACCENT);
+    ctx.set_visuals(visuals);
+}
+
+#[allow(dead_code)]
+fn _keep_placeholder(_: &Path) -> RgbaImage {
+    solid_placeholder(16, 9, [24, 24, 29])
+}

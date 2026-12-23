@@ -1,0 +1,8 @@
+/target/
+*.exe
+*.zip
+clipfarm_config.json
+_bpm_cache.json
+inspect/
+.DS_Store
+Thumbs.db

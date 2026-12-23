@@ -1,0 +1,75 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  FFMPEG_URL: https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test
+
+      - name: Build ClipFarm.exe
+        run: cargo build --release
+
+      - name: Download bundled FFmpeg
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Invoke-WebRequest -Uri $env:FFMPEG_URL -OutFile ffmpeg-essentials.zip
+          Expand-Archive -Path ffmpeg-essentials.zip -DestinationPath ffmpeg-extract -Force
+          $root = Get-ChildItem ffmpeg-extract -Directory | Select-Object -First 1
+          New-Item -ItemType Directory -Force -Path stage/ffmpeg/bin | Out-Null
+          Copy-Item "target/release/ClipFarm.exe" stage/
+          Copy-Item "LICENSE" stage/
+          foreach ($t in @("ffmpeg", "ffprobe", "ffplay")) {
+            Copy-Item (Join-Path $root.FullName "bin/$t.exe") "stage/ffmpeg/bin/$t.exe"
+          }
+          Copy-Item (Join-Path $root.FullName "LICENSE") stage/FFMPEG-LICENSE.txt
+
+      - name: Package portable zip
+        shell: pwsh
+        run: |
+          Compress-Archive -Path stage/ClipFarm.exe, stage/ffmpeg, stage/FFMPEG-LICENSE.txt, stage/LICENSE -DestinationPath ClipFarm-Windows-Portable.zip -Force
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          if (-not (Test-Path $makensis)) { choco install nsis -y --no-progress }
+          & $makensis "-DSTAGE=$PWD\stage" "-DOUTFILE=$PWD\ClipFarm-Setup.exe" installer/clipfarm.nsi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ClipFarm-Windows
+          path: |
+            ClipFarm-Windows-Portable.zip
+            ClipFarm-Setup.exe
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            ClipFarm-Windows-Portable.zip
+            ClipFarm-Setup.exe
+          generate_release_notes: true
