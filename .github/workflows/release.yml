@@ -23,12 +23,6 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Run tests
-        run: cargo test
-
-      - name: Build ClipFarm.exe
-        run: cargo build --release
-
       - name: Download bundled FFmpeg
         shell: pwsh
         run: |
@@ -37,12 +31,22 @@ jobs:
           Expand-Archive -Path ffmpeg-essentials.zip -DestinationPath ffmpeg-extract -Force
           $root = Get-ChildItem ffmpeg-extract -Directory | Select-Object -First 1
           New-Item -ItemType Directory -Force -Path stage/ffmpeg/bin | Out-Null
-          Copy-Item "target/release/ClipFarm.exe" stage/
           Copy-Item "LICENSE" stage/
           foreach ($t in @("ffmpeg", "ffprobe", "ffplay")) {
             Copy-Item (Join-Path $root.FullName "bin/$t.exe") "stage/ffmpeg/bin/$t.exe"
           }
           Copy-Item (Join-Path $root.FullName "LICENSE") stage/FFMPEG-LICENSE.txt
+          "$PWD\stage\ffmpeg\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Run tests
+        run: cargo test
+
+      - name: Build ClipFarm.exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --release
+          Copy-Item "target/release/ClipFarm.exe" stage/
 
       - name: Package portable zip
         shell: pwsh
