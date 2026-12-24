@@ -342,15 +342,34 @@ where
         clash += 1;
     }
 
-    let script_path = std::env::temp_dir().join(format!(
-        "clipfarm_fc_{}_{}.txt",
-        std::process::id(),
-        stamp
-    ));
-    std::fs::write(&script_path, &fc_clean)
-        .map_err(|e| format!("Failed to write filter script: {e}"))?;
-
-    cmd.arg("-filter_complex_script").arg(&script_path);
+    // FFmpeg 9.0+ removed -filter_complex_script in favor of -/filter_complex.
+    // Pass -filter_complex inline when it fits comfortably within Windows' 32 KB
+    // CreateProcess limit, and fall back to a script file with -/filter_complex
+    // (FFmpeg 7+) or -filter_complex_script (legacy FFmpeg) for huge graphs.
+    let script_path: Option<PathBuf> = if fc_clean.len() <= 20_000 {
+        cmd.arg("-filter_complex").arg(&fc_clean);
+        None
+    } else {
+        let sp = std::env::temp_dir().join(format!(
+            "clipfarm_fc_{}_{}.txt",
+            std::process::id(),
+            stamp
+        ));
+        std::fs::write(&sp, &fc_clean)
+            .map_err(|e| format!("Failed to write filter script: {e}"))?;
+        let use_slash = cmd_no_window(&job.ffmpeg)
+            .args(["-hide_banner", "-h", "long"])
+            .output()
+            .ok()
+            .map(|o| {
+                let out = String::from_utf8_lossy(&o.stdout);
+                out.contains("-/filter_complex") || !out.contains("-filter_complex_script")
+            })
+            .unwrap_or(true);
+        cmd.arg(if use_slash { "-/filter_complex" } else { "-filter_complex_script" })
+            .arg(&sp);
+        Some(sp)
+    };
     cmd.args(["-map", &cur_v]);
     if let Some(ref fa) = final_a {
         cmd.args(["-map", fa]);
@@ -415,7 +434,7 @@ where
     let status = child
         .wait()
         .map_err(|e| format!("Failed waiting for ffmpeg: {e}"))?;
-    let _ = std::fs::remove_file(&script_path);
+    if let Some(ref sp) = script_path { let _ = std::fs::remove_file(sp); }
     let stderr_text = stderr_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
