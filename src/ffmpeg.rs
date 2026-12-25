@@ -518,6 +518,10 @@ pub fn open_folder_in_explorer(dir: &Path) {
 }
 
 pub fn reveal_file_in_explorer(file: &Path) {
+    if cfg!(test) {
+        let _ = file;
+        return;
+    }
     #[cfg(windows)]
     {
         if file.exists() {

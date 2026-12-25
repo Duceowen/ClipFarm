@@ -348,7 +348,7 @@ impl YouTubeUi {
                             self.load_video(p, false, None, None, None);
                         }
 
-                        if ui.button("Browse Any Video...").clicked() {
+                        if ui.button("Browse Any Video...").clicked() && !cfg!(test) {
                             if let Some(p) = rfd::FileDialog::new()
                                 .set_title("Select Video to Upload")
                                 .add_filter("Video files", &["mp4", "mkv", "mov", "webm", "avi"])
@@ -410,7 +410,7 @@ impl YouTubeUi {
                                     }
                                 }
                             });
-                        if ui.button("Browse Thumbnail...").clicked() {
+                        if ui.button("Browse Thumbnail...").clicked() && !cfg!(test) {
                             if let Some(p) = rfd::FileDialog::new()
                                 .set_title("Select Thumbnail Image")
                                 .add_filter("Images", &["jpg", "jpeg", "png"])

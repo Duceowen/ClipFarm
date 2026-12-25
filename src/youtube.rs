@@ -98,6 +98,13 @@ pub struct UploadSuccess {
 
 /// Open a URL in the user's default browser without shell metacharacter corruption.
 pub fn open_url_in_browser(url: &str) {
+    // Unit tests click the YouTube UI headlessly. Launching a browser from those
+    // clicks can leave a child process holding the test harness output pipe,
+    // which makes `cargo test` hang on Windows CI.
+    if cfg!(test) {
+        let _ = url;
+        return;
+    }
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
