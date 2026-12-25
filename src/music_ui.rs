@@ -4,7 +4,8 @@ use crate::library::{fmt_dur, human_size};
 use crate::music::{
     cache_lookup, cache_store, download_track, import_local_track, license_badge,
     license_needs_credit, license_youtube_safe, load_bpm_cache, save_bpm_cache, scan_library,
-    fetch_more_ia, fmt_mss, live_filter, parse_duration_input, search_music, sidecar_path, BpmCache,
+    fetch_more_ia, fmt_mss, live_filter_curated, parse_duration_input, search_music, sidecar_path,
+    source_tier_label, BpmCache,
     DurationInput, IaCursor, LibraryTrack, LengthMode, LicenseFilter, MoreOutcome, OnlineTrack,
     PreviewPlayer, SearchOutcome, VIBE_PRESETS,
 };
@@ -16,11 +17,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
-const ACCENT: Color32 = Color32::from_rgb(255, 113, 0);
-const TEXT_MUTED: Color32 = Color32::from_rgb(154, 154, 165);
-const COLOR_OK: Color32 = Color32::from_rgb(107, 214, 138);
-const COLOR_ERR: Color32 = Color32::from_rgb(255, 107, 107);
-const PANEL_DARK: Color32 = Color32::from_rgb(34, 34, 41);
+use crate::theme::{
+    card_frame, pill, row_frame, ACCENT, COLOR_AI, COLOR_ERR, COLOR_INFO, COLOR_OK, COLOR_WARN,
+    TEXT_MAIN, TEXT_MUTED,
+};
 
 pub enum MusicEvent {
     SearchDone {
@@ -67,7 +67,9 @@ pub struct MusicUi {
     pub filter_text: String,
     /// Indices into results that pass the live filters, in display order.
     filtered: Vec<usize>,
-    filter_key: Option<(String, LengthMode, LicenseFilter, String, usize)>,
+    filter_key: Option<(String, LengthMode, LicenseFilter, String, usize, bool)>,
+    last_vol_apply: Option<std::time::Instant>,
+    now_playing_label: String,
     last_valid_target: Option<f64>,
     ia_cursor: IaCursor,
     fetching_more: bool,
@@ -102,6 +104,8 @@ impl MusicUi {
             filter_text: String::new(),
             filtered: Vec::new(),
             filter_key: None,
+            last_vol_apply: None,
+            now_playing_label: String::new(),
             last_valid_target: None,
             ia_cursor: IaCursor::default(),
             fetching_more: false,
@@ -127,7 +131,7 @@ impl MusicUi {
     }
 
     /// Recompute the live-filtered view if any filter input or the pool changed.
-    fn refresh_filtered(&mut self) {
+    fn refresh_filtered(&mut self, curated_only: bool) {
         let parsed = parse_duration_input(&self.length_text);
         let target = match parsed {
             DurationInput::Empty => {
@@ -138,7 +142,6 @@ impl MusicUi {
                 self.last_valid_target = Some(v);
                 Some(v)
             }
-            // Partial/invalid text while typing: keep the last valid length applied.
             DurationInput::Invalid => self.last_valid_target,
         };
         let key = (
@@ -147,6 +150,7 @@ impl MusicUi {
             self.license,
             self.filter_text.clone(),
             self.results.len(),
+            curated_only,
         );
         if self.filter_key.as_ref() == Some(&key) {
             return;
@@ -154,7 +158,14 @@ impl MusicUi {
         if self.filter_key.is_some() {
             self.visible_results = PAGE_SIZE;
         }
-        self.filtered = live_filter(&self.results, self.license, target, self.length_mode, &self.filter_text);
+        self.filtered = live_filter_curated(
+            &self.results,
+            self.license,
+            target,
+            self.length_mode,
+            &self.filter_text,
+            curated_only,
+        );
         self.filter_key = Some(key);
     }
 
@@ -392,6 +403,7 @@ impl MusicUi {
         actions
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -400,20 +412,89 @@ impl MusicUi {
         ffprobe: Option<PathBuf>,
         ffmpeg: Option<PathBuf>,
         stitcher_total: Option<f64>,
-    ) -> Vec<MusicAction> {
+        preview_volume: &mut u8,
+        preview_muted: &mut bool,
+        curated_only: &mut bool,
+    ) -> (Vec<MusicAction>, bool) {
         let mut actions = self.poll(music_dir, ffprobe.clone(), ffmpeg.clone());
+        let mut config_changed = false;
         if self.library_dir_scanned.as_deref() != Some(music_dir) {
             self.refresh_library(music_dir, ffprobe.clone(), ffmpeg.clone());
         }
 
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Music Library").size(18.0).strong().color(ACCENT));
-            ui.label(
-                RichText::new("Copyright-free search - no API key needed (Openverse + Internet Archive)")
-                    .color(TEXT_MUTED),
-            );
+        // Top header + Preview Volume bar
+        card_frame().show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Music Library").size(17.0).strong().color(TEXT_MAIN));
+                pill(ui, "Studio + CC0 + CC-BY", COLOR_OK);
+                ui.label(
+                    RichText::new("Zero API keys — Incompetech, ccMixter, Openverse & curated Archive")
+                        .size(11.5)
+                        .color(TEXT_MUTED),
+                );
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                let is_playing = self.preview.playing().is_some();
+                if is_playing {
+                    pill(ui, "PLAYING", ACCENT);
+                    if !self.now_playing_label.is_empty() {
+                        ui.label(RichText::new(&self.now_playing_label).size(12.0).strong().color(TEXT_MAIN));
+                    }
+                    if ui.button("Stop").clicked() {
+                        self.preview.stop();
+                        self.now_playing_label.clear();
+                    }
+                } else {
+                    pill(ui, "PREVIEW READY", COLOR_INFO);
+                    ui.label(RichText::new("Click Preview on any track below").size(11.5).color(TEXT_MUTED));
+                }
+
+                ui.separator();
+
+                let mute_label = if *preview_muted || *preview_volume == 0 { "Muted" } else { "Mute" };
+                let mute_btn = if *preview_muted {
+                    egui::Button::new(RichText::new(mute_label).strong().color(Color32::BLACK)).fill(COLOR_WARN)
+                } else {
+                    egui::Button::new(mute_label)
+                };
+                if ui.add(mute_btn).on_hover_text("Mute / unmute audio & video previews").clicked() {
+                    *preview_muted = !*preview_muted;
+                    config_changed = true;
+                    let eff = if *preview_muted { 0 } else { *preview_volume };
+                    self.preview.set_volume(eff);
+                }
+
+                ui.label(RichText::new("Volume:").size(12.0).color(TEXT_MUTED));
+                let mut vol_f = *preview_volume as u32;
+                let slider = ui.add(
+                    egui::Slider::new(&mut vol_f, 0..=100)
+                        .suffix("%")
+                        .clamp_to_range(true),
+                );
+                if slider.changed() {
+                    *preview_volume = vol_f.min(100) as u8;
+                    if *preview_volume > 0 && *preview_muted {
+                        *preview_muted = false;
+                    }
+                    config_changed = true;
+                    let can_apply = self
+                        .last_vol_apply
+                        .map(|t| t.elapsed() >= std::time::Duration::from_millis(160))
+                        .unwrap_or(true);
+                    if can_apply || slider.drag_stopped() {
+                        self.last_vol_apply = Some(std::time::Instant::now());
+                        let eff = if *preview_muted { 0 } else { *preview_volume };
+                        self.preview.set_volume(eff);
+                    }
+                }
+                if slider.drag_stopped() {
+                    let eff = if *preview_muted { 0 } else { *preview_volume };
+                    self.preview.set_volume(eff);
+                }
+            });
         });
-        ui.add_space(4.0);
+        ui.add_space(6.0);
 
         let mut do_search: Option<String> = None;
         ui.horizontal(|ui| {
@@ -458,10 +539,7 @@ impl MusicUi {
         // ---------------- Live filter bar (instant, client-side) ----------------
         ui.add_space(4.0);
         let parsed = parse_duration_input(&self.length_text);
-        egui::Frame::new()
-            .fill(PANEL_DARK)
-            .inner_margin(egui::Margin::symmetric(8, 5))
-            .show(ui, |ui| {
+        card_frame().show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Live filter (instant):").strong().color(ACCENT))
                         .on_hover_text("Filters the tracks already loaded. Nothing is re-searched on the web.");
@@ -513,14 +591,21 @@ impl MusicUi {
                             ui.selectable_value(&mut self.license, LicenseFilter::Cc0PublicDomain, "CC0 Only (no credit needed)");
                             ui.selectable_value(&mut self.license, LicenseFilter::AllCc, "All CC (incl. NonCommercial / NoDerivs)");
                         });
-                    ui.label("Filter text:");
+                    ui.label("Filter:");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.filter_text)
                             .desired_width(120.0)
                             .hint_text("title / artist"),
                     );
+                    if ui
+                        .checkbox(curated_only, "Curated (Hide Low-Quality)")
+                        .on_hover_text("Filter out podcasts, spoken word, sound effects, test uploads, and rank studio/curated tracks first")
+                        .changed()
+                    {
+                        config_changed = true;
+                    }
                 });
-                self.refresh_filtered();
+                self.refresh_filtered(*curated_only);
                 ui.horizontal_wrapped(|ui| {
                     if !self.results.is_empty() {
                         let mut desc = Vec::new();
@@ -562,7 +647,7 @@ impl MusicUi {
         }
 
         let playing = self.preview.playing();
-        let mut preview_toggle: Option<String> = None;
+        let mut preview_toggle: Option<(String, String)> = None;
         let mut download_track_req: Option<OnlineTrack> = None;
         let mut copy_text: Option<String> = None;
 
@@ -584,33 +669,41 @@ impl MusicUi {
                     .collect();
                 for (i, t) in shown.iter().enumerate() {
                     let t = t.clone();
-                    egui::Frame::new()
-                        .fill(if i % 2 == 0 { Color32::from_rgb(28, 28, 34) } else { PANEL_DARK })
-                        .inner_margin(egui::Margin::symmetric(6, 3))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let is_playing = playing.as_deref() == Some(t.audio_url.as_str());
-                                if ui.button(if is_playing { "Stop" } else { "Preview" }).clicked() {
-                                    preview_toggle = Some(t.audio_url.clone());
-                                }
-                                let dl_busy = self.downloading.is_some();
-                                if ui.add_enabled(!dl_busy, egui::Button::new("Download")).clicked() {
-                                    download_track_req = Some(t.clone());
-                                }
-                                if license_needs_credit(&t.license) && ui.button("Copy Credit").clicked() {
-                                    copy_text = Some(t.credit());
-                                }
-                                let badge = license_badge(&t.license, &t.license_version);
-                                let badge_color = if license_youtube_safe(&t.license) { COLOR_OK } else { ACCENT };
-                                ui.label(RichText::new(badge).strong().color(badge_color));
-                                ui.label(RichText::new(fmt_dur(t.duration)).monospace());
-                                ui.label(RichText::new(&t.title).strong());
-                                if !t.artist.is_empty() {
-                                    ui.label(RichText::new(format!("- {}", t.artist)).color(TEXT_MUTED));
-                                }
-                                ui.label(RichText::new(&t.source).size(10.0).color(TEXT_MUTED));
-                            });
+                    row_frame(i % 2 == 1).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let is_playing = playing.as_deref() == Some(t.audio_url.as_str());
+                            let pbtn = if is_playing {
+                                egui::Button::new(RichText::new("Stop").strong().color(Color32::BLACK)).fill(ACCENT)
+                            } else {
+                                egui::Button::new("Preview")
+                            };
+                            if ui.add(pbtn).clicked() {
+                                preview_toggle = Some((t.audio_url.clone(), t.title.clone()));
+                            }
+                            let dl_busy = self.downloading.is_some();
+                            if ui.add_enabled(!dl_busy, egui::Button::new("Download")).clicked() {
+                                download_track_req = Some(t.clone());
+                            }
+                            if license_needs_credit(&t.license) && ui.small_button("Credit").on_hover_text("Copy YouTube credit line").clicked() {
+                                copy_text = Some(t.credit());
+                            }
+                            let tier = source_tier_label(&t.source);
+                            let tier_color = match tier {
+                                "Studio" => COLOR_AI,
+                                "Curated" => COLOR_INFO,
+                                _ => TEXT_MUTED,
+                            };
+                            pill(ui, tier, tier_color);
+                            let badge = license_badge(&t.license, &t.license_version);
+                            let badge_color = if license_youtube_safe(&t.license) { COLOR_OK } else { COLOR_WARN };
+                            pill(ui, &badge, badge_color);
+                            pill(ui, &fmt_dur(t.duration), COLOR_INFO);
+                            ui.label(RichText::new(&t.title).strong().color(TEXT_MAIN));
+                            if !t.artist.is_empty() {
+                                ui.label(RichText::new(format!("— {}", t.artist)).color(TEXT_MUTED));
+                            }
                         });
+                    });
                 }
             });
         ui.horizontal_wrapped(|ui| {
@@ -699,7 +792,7 @@ impl MusicUi {
                         let key = t.path.to_string_lossy().to_string();
                         let is_playing = playing.as_deref() == Some(key.as_str());
                         if ui.button(if is_playing { "Stop" } else { "Play" }).clicked() {
-                            preview_toggle = Some(key.clone());
+                            preview_toggle = Some((key.clone(), t.file_name.clone()));
                         }
                         let use_btn = egui::Button::new(RichText::new("Use in Stitcher").strong().color(Color32::BLACK)).fill(ACCENT);
                         if ui.add(use_btn).clicked() {
@@ -755,12 +848,15 @@ impl MusicUi {
                 }
             });
 
-        if let Some(target) = preview_toggle {
+        if let Some((target, label)) = preview_toggle {
             if playing.as_deref() == Some(target.as_str()) {
                 self.preview.stop();
+                self.now_playing_label.clear();
             } else if let Some(fp) = ffplay {
-                if let Err(e) = self.preview.play(fp, &target) {
-                    actions.push(MusicAction::Status(e, true));
+                let eff_vol = if *preview_muted { 0 } else { *preview_volume };
+                match self.preview.play_with_volume(fp, &target, eff_vol, 0.0) {
+                    Ok(()) => self.now_playing_label = label,
+                    Err(e) => actions.push(MusicAction::Status(e, true)),
                 }
             } else {
                 actions.push(MusicAction::Status(
@@ -816,7 +912,7 @@ impl MusicUi {
             });
             actions.push(MusicAction::UseInStitcher { path: p, analysis });
         }
-        actions
+        (actions, config_changed)
     }
 }
 

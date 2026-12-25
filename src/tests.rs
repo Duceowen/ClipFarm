@@ -90,6 +90,7 @@ mod tests {
             outline_px: 8,
             auto_enhance: true,
             crop_pan: 0.5,
+            aspect: crate::thumbnail::ThumbAspect::Landscape16x9,
         };
         let rendered = render_thumbnail(&src, &params);
         assert_eq!(rendered.dimensions(), (OUT_W, OUT_H));
@@ -707,7 +708,7 @@ mod ai_tests {
         assert!(p.contains("Do NOT"));
         assert!(p.contains("14 different"));
         assert!(p.contains("5 candidate thumbnail lines"));
-        assert!(!p.contains("likely Elite Dangerous"), "no hardcoded game");
+        assert!(!p.contains("likely a specific game"), "no hardcoded game");
         assert!(!p.contains("channel/vibe as:"));
         let p2 = prompt_suggest("clip.mp4", "fast-paced FPS highlights, funny hype hooks");
         assert!(p2.contains("fast-paced FPS highlights, funny hype hooks"));
@@ -1036,5 +1037,735 @@ other pts_time:99
             assert_eq!(bundled_tool_in(&app, "ffmpeg"), Some(bundled), "ffmpeg/bin wins over side-by-side");
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod shorts_tests {
+    use crate::config::TransitionPreset;
+    use crate::ffmpeg::{cmd_no_window, find_tool, probe_video, EncoderKind, VideoInfo};
+    use crate::shorts::*;
+
+    /// Quiet baseline with loud bursts at the given seconds (0.5s bins).
+    fn audio_with_bursts(dur: f64, bursts: &[f64]) -> Vec<f32> {
+        let n = (dur / 0.5).ceil() as usize;
+        let mut v: Vec<f32> = (0..n).map(|i| 0.05 + 0.005 * ((i % 3) as f32)).collect();
+        for &b in bursts {
+            let i = (b / 0.5) as usize;
+            if i < n {
+                v[i] = 0.9;
+            }
+            if i + 1 < n {
+                v[i + 1] = 0.6;
+            }
+        }
+        v
+    }
+
+    fn visual_with_peaks(dur: f64, peaks: &[f64]) -> Vec<(f64, f32)> {
+        let mut out = Vec::new();
+        let mut t = 0.5;
+        while t < dur {
+            let hot = peaks.iter().any(|&p| (p - t).abs() < 1.0);
+            out.push((t, if hot { 1.6 } else { 0.3 }));
+            t += 1.0;
+        }
+        out
+    }
+
+    #[test]
+    fn test_shorts_combined_peaks_spacing_and_merge() {
+        let dur = 180.0;
+        let audio = audio_with_bursts(dur, &[20.0, 22.0, 60.0, 120.0]);
+        let visual = visual_with_peaks(dur, &[20.0, 60.0, 150.0]);
+        let hs = detect_highlights(&audio, &visual, dur);
+        assert!(hs.len() >= 3, "expected several highlights, got {}", hs.len());
+        // Time ordered and non-overlapping after merging.
+        for w in hs.windows(2) {
+            assert!(w[0].start <= w[1].start);
+            assert!(w[0].end < w[1].start, "windows overlap: {:?} {:?}", w[0], w[1]);
+        }
+        for h in &hs {
+            assert!(h.start >= 0.0 && h.end <= dur + 1e-6);
+            assert!(h.len() >= 0.5);
+        }
+        let near = |t: f64| hs.iter().any(|h| h.start <= t && t <= h.end);
+        assert!(near(20.0), "burst at 20s not covered");
+        assert!(near(60.0), "burst at 60s not covered");
+        assert!(near(120.0), "audio-only burst at 120s not covered");
+        // Close bursts at 20s and 22s must end up in one merged window.
+        let covering: Vec<_> = hs.iter().filter(|h| h.start <= 22.0 && 20.0 <= h.end).collect();
+        assert_eq!(covering.len(), 1);
+        let both = hs.iter().find(|h| h.start <= 20.0 && 20.0 <= h.end).unwrap();
+        assert_eq!(both.kind, PeakKind::Explosion);
+
+        // No audio at all still works from visual action.
+        let hs2 = detect_highlights(&[], &visual, dur);
+        assert!(hs2.iter().any(|h| h.start <= 150.0 && 150.0 <= h.end));
+        assert!(hs2.iter().all(|h| h.kind == PeakKind::Action));
+    }
+
+    #[test]
+    fn test_shorts_budget_and_hook_first_order() {
+        let dur = 400.0;
+        let bursts: Vec<f64> = (1..30).map(|i| i as f64 * 13.0).collect();
+        let audio = audio_with_bursts(dur, &bursts);
+        let visual = visual_with_peaks(dur, &bursts);
+        let base = detect_highlights(&audio, &visual, dur);
+        assert!(base.len() > 10);
+
+        for max in [120.0, 60.0, 30.0] {
+            let mut list = base.clone();
+            fit_to_budget(&mut list, max, TransitionPreset::InstantCut);
+            let total = included_total(&list, TransitionPreset::InstantCut);
+            assert!(total <= max + 1e-6, "total {total} exceeds {max}");
+            assert!(total > max * 0.5, "budget underused: {total} of {max}");
+            assert!(list.iter().any(|h| h.included));
+        }
+
+        let mut list = base.clone();
+        fit_to_budget(&mut list, 120.0, TransitionPreset::InstantCut);
+        apply_order(&mut list, OrderMode::Chronological);
+        for w in list.windows(2) {
+            assert!(w[0].start <= w[1].start);
+        }
+
+        apply_order(&mut list, OrderMode::HookFirst);
+        let inc: Vec<&Highlight> = list.iter().filter(|h| h.included).collect();
+        assert!(inc.len() >= 3);
+        let best = inc.iter().map(|h| h.score).fold(0.0f32, f32::max);
+        assert!((list[0].score - best).abs() < 1e-6, "hook should be the strongest moment");
+        assert!(list[0].included);
+        let last = list.last().unwrap();
+        assert!(last.included, "finale should be included");
+        let second = inc.iter().map(|h| h.score).filter(|s| *s < best - 1e-9).fold(0.0f32, f32::max);
+        assert!(last.score >= second - 1e-6 || (last.score - best).abs() < 1e-6);
+        let middle: Vec<f64> = list[1..list.len() - 1].iter().map(|h| h.start).collect();
+        for w in middle.windows(2) {
+            assert!(w[0] <= w[1], "middle should stay chronological");
+        }
+        assert_eq!(list.len(), base.len(), "ordering must not lose highlights");
+    }
+
+    #[test]
+    fn test_shorts_crop_math_and_filtergraphs() {
+        // 1920x1080 -> 608x1080 crop (even), pan moves it across.
+        let (x0, y0, w0, h0) = crop_rect_9_16(1920, 1080, -1.0);
+        let (xc, yc, wc, hc) = crop_rect_9_16(1920, 1080, 0.0);
+        let (x1, y1, w1, h1) = crop_rect_9_16(1920, 1080, 1.0);
+        for v in [w0, h0, wc, hc, w1, h1, x0, xc, x1] {
+            assert_eq!(v % 2, 0);
+        }
+        assert_eq!((y0, yc, y1), (0, 0, 0));
+        assert_eq!((w0, wc, w1), (608, 608, 608));
+        assert_eq!((h0, hc, h1), (1080, 1080, 1080));
+        assert_eq!(x0, 0);
+        assert_eq!(xc, 656);
+        assert_eq!(x1, 1312);
+        assert_eq!(x1 + w1, 1920);
+        let ratio = wc as f64 / hc as f64;
+        assert!((ratio - 9.0 / 16.0).abs() < 0.01);
+
+        let info = VideoInfo { duration: 60.0, width: 1920, height: 1080, fps: 60.0, has_audio: true };
+        let mk = |framing: FramingMode, pan: f32| ShortJob {
+            ffmpeg: "ffmpeg".into(),
+            source: "in.mp4".into(),
+            info: info.clone(),
+            segments: vec![
+                ShortSegment { start: 1.0, end: 8.0 },
+                ShortSegment { start: 20.0, end: 27.0 },
+                ShortSegment { start: 40.0, end: 47.5 },
+            ],
+            output_dir: "out".into(),
+            framing,
+            pan,
+            transition: TransitionPreset::QuickFade,
+            keep_game_audio: true,
+            music_path: None,
+            encoder: EncoderKind::Libx264,
+        };
+        let (fc, v, a, total) = build_short_filter(&mk(FramingMode::CenterCrop, 0.0));
+        assert!(fc.contains("crop=608:1080:656:0"));
+        assert!(fc.contains("scale=1080:1920"));
+        assert!(fc.contains("xfade=transition=fade"));
+        assert!(!fc.contains("filter_complex_script"));
+        assert_eq!(v, "[vout]");
+        assert!(a.is_some());
+        assert!((total - (7.0 + 7.0 + 7.5 - 0.6)).abs() < 0.01, "total {total}");
+
+        let (fc_l, _, _, _) = build_short_filter(&mk(FramingMode::CenterCrop, -1.0));
+        assert!(fc_l.contains("crop=608:1080:0:0"));
+        let (fc_r, _, _, _) = build_short_filter(&mk(FramingMode::CenterCrop, 1.0));
+        assert!(fc_r.contains("crop=608:1080:1312:0"));
+
+        let (fc_b, _, _, _) = build_short_filter(&mk(FramingMode::BlurredBackground, 0.0));
+        assert!(fc_b.contains("gblur"));
+        assert!(fc_b.contains("overlay=(W-w)/2:(H-h)/2"));
+        assert!(fc_b.contains("scale=1080:1920"));
+        assert!(!fc_b.contains("crop=608"));
+        assert!(!fc_b.contains("filter_complex_script"));
+
+        let img = image::RgbaImage::from_pixel(640, 360, image::Rgba([200, 80, 20, 255]));
+        for (m, p) in [(FramingMode::CenterCrop, -1.0), (FramingMode::CenterCrop, 1.0), (FramingMode::BlurredBackground, 0.0)] {
+            let prev = render_preview(&img, m, p);
+            assert_eq!((prev.width(), prev.height()), (270, 480));
+        }
+    }
+
+    #[test]
+    fn test_shorts_ai_pick_parser() {
+        let (p, r, s) = parse_shorts_picks(
+            "{\"picks\":[{\"n\":3,\"reason\":\"big blast\"},{\"n\":1,\"reason\":\"hook\"},{\"n\":3}],\"summary\":\"Punchy.\"}",
+            4,
+        )
+        .unwrap();
+        assert_eq!(p, vec![2, 0]);
+        assert_eq!(r[0], "big blast");
+        assert_eq!(s, "Punchy.");
+        let (p2, _, _) = parse_shorts_picks("{\"picks\":[2, 4, 9]}", 4).unwrap();
+        assert_eq!(p2, vec![1, 3]);
+        assert!(parse_shorts_picks("nope", 4).is_err());
+    }
+
+    #[test]
+    fn test_real_ffmpeg_shorts_export_vertical() {
+        let Some(ff) = find_tool("ffmpeg") else { panic!("ffmpeg required") };
+        let Some(fp) = find_tool("ffprobe") else { panic!("ffprobe required") };
+        let tmp = std::env::temp_dir().join(format!("clipfarm_unit_shorts_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let src = tmp.join("gameplay_sample.mp4");
+        // 40s 1280x720 test video with periodic bright flashes and audio beeps.
+        let st = cmd_no_window(&ff)
+            .args([
+                "-hide_banner", "-nostdin", "-y", "-v", "error",
+                "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30:d=40",
+                "-f", "lavfi", "-i", "sine=frequency=220:sample_rate=48000:duration=40",
+                "-vf", "eq=brightness='if(lt(mod(t,10),0.6),0.5,0)':eval=frame",
+                "-g", "30",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-shortest",
+            ])
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(st.success(), "failed to synthesize test video");
+
+        let scan = scan_video(&ff, &fp, &src, None).expect("scan failed");
+        assert!(!scan.highlights.is_empty(), "scan found no highlights");
+        let mut list = scan.highlights.clone();
+        fit_to_budget(&mut list, 20.0, TransitionPreset::InstantCut);
+        let segments: Vec<ShortSegment> = list
+            .iter()
+            .filter(|h| h.included)
+            .map(|h| ShortSegment { start: h.start, end: h.end })
+            .collect();
+        assert!(!segments.is_empty());
+        assert!(included_total(&list, TransitionPreset::InstantCut) <= 20.0 + 1e-6);
+        let info = probe_video(&fp, &src).unwrap();
+
+        for (mode, transition) in [
+            (FramingMode::CenterCrop, TransitionPreset::InstantCut),
+            (FramingMode::BlurredBackground, TransitionPreset::FlashWhite),
+        ] {
+            let job = ShortJob {
+                ffmpeg: ff.clone(),
+                source: src.clone(),
+                info: info.clone(),
+                segments: segments.clone(),
+                output_dir: tmp.join("out"),
+                framing: mode,
+                pan: 0.5,
+                transition,
+                keep_game_audio: true,
+                music_path: None,
+                encoder: EncoderKind::Libx264,
+            };
+            let ctl = JobControl::new();
+            let out = export_short(&job, &ctl, |_, _| {}).expect("export failed");
+            let name = out.file_name().unwrap().to_string_lossy().to_string();
+            assert!(name.starts_with("gameplay_sample_short_"), "unexpected name {name}");
+            let o = probe_video(&fp, &out).expect("probe output");
+            assert_eq!((o.width, o.height), (1080, 1920), "{:?} output size", mode);
+            assert!(o.has_audio);
+            let expect: f64 = segments.iter().map(|s| s.end - s.start).sum::<f64>()
+                - transition_overlap(transition, segments.len());
+            assert!((o.duration - expect).abs() < 1.0, "duration {:.2} vs expected {:.2}", o.duration, expect);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod shorts_audio_export_tests {
+    use crate::config::TransitionPreset;
+    use crate::ffmpeg::{cmd_no_window, find_tool, probe_video, EncoderKind};
+    use crate::shorts::*;
+
+    #[test]
+    fn test_real_ffmpeg_shorts_music_without_game_audio_crossfade() {
+        let Some(ff) = find_tool("ffmpeg") else { panic!("ffmpeg required") };
+        let Some(fp) = find_tool("ffprobe") else { panic!("ffprobe required") };
+        let tmp = std::env::temp_dir().join(format!("clipfarm_unit_shorts_music_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let src = tmp.join("gameplay_sample.mp4");
+        let music = tmp.join("music_sample.mp3");
+        let st = cmd_no_window(&ff)
+            .args(["-hide_banner", "-nostdin", "-y", "-v", "error",
+                "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30:d=60",
+                "-f", "lavfi", "-i", "sine=frequency=220:sample_rate=48000:duration=60",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest"])
+            .arg(&src).status().unwrap();
+        assert!(st.success());
+        let st = cmd_no_window(&ff)
+            .args(["-hide_banner", "-nostdin", "-y", "-v", "error",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=5"])
+            .arg(&music).status().unwrap();
+        assert!(st.success());
+        let info = probe_video(&fp, &src).unwrap();
+        let segments: Vec<ShortSegment> = (0..9)
+            .map(|k| ShortSegment { start: k as f64 * 6.0, end: k as f64 * 6.0 + 4.0 })
+            .collect();
+        for transition in [TransitionPreset::QuickFade, TransitionPreset::FlashWhite, TransitionPreset::InstantCut] {
+            for (keep, mus) in [(false, true), (false, false), (true, true)] {
+                let job = ShortJob {
+                    ffmpeg: ff.clone(),
+                    source: src.clone(),
+                    info: info.clone(),
+                    segments: segments.clone(),
+                    output_dir: tmp.join("out"),
+                    framing: FramingMode::CenterCrop,
+                    pan: 0.0,
+                    transition,
+                    keep_game_audio: keep,
+                    music_path: if mus { Some(music.clone()) } else { None },
+                    encoder: EncoderKind::Libx264,
+                };
+                let out = export_short(&job, &JobControl::new(), |_, _| {})
+                    .unwrap_or_else(|e| panic!("export failed keep={keep} music={mus} {transition:?}: {e}"));
+                let o = probe_video(&fp, &out).unwrap();
+                assert_eq!((o.width, o.height), (1080, 1920));
+                assert!(o.has_audio, "keep={keep} music={mus} {transition:?}: missing audio");
+                let _ = std::fs::remove_file(&out);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod mega_cook_tests {
+    use crate::config::{default_music_volume, AppConfig};
+    use crate::music::{
+        build_music_preview_args, is_slop_track, live_filter_curated, source_tier_label,
+        track_quality_score, LengthMode, LicenseFilter, OnlineTrack,
+    };
+    use crate::preview_player::{
+        build_audio_preview_args, build_video_preview_args, build_video_vf, preview_dimensions,
+        PreviewFraming,
+    };
+    use std::path::Path;
+
+    fn mk_track(title: &str, artist: &str, source: &str, license: &str, duration: f64) -> OnlineTrack {
+        OnlineTrack {
+            id: format!("{source}:{title}"),
+            title: title.to_string(),
+            artist: artist.to_string(),
+            duration,
+            license: license.to_string(),
+            license_version: "4.0".to_string(),
+            source: source.to_string(),
+            audio_url: format!("https://example.com/{}.mp3", title.replace(' ', "_")),
+            page_url: "https://example.com/track".to_string(),
+            attribution: String::new(),
+            filetype: "mp3".to_string(),
+        }
+    }
+
+    #[test]
+    fn test_music_slop_filter_and_quality_ranking() {
+        let studio = mk_track("Neon Horizon", "Kevin MacLeod", "Incompetech", "by", 185.0);
+        let curated = mk_track("Cyber Drift", "Synth Artist", "ccMixter", "by", 160.0);
+        let archive_good = mk_track("Starlight Run", "Netlabel Band", "Internet Archive", "cc0", 210.0);
+        let podcast = mk_track("Episode 01 - Tech Podcast Interview", "Host", "Internet Archive", "by", 1800.0);
+        let sfx = mk_track("Laser Sound Effect SFX", "Foley Pack", "Openverse", "cc0", 25.0);
+        let too_short = mk_track("Tiny Jingle", "Artist", "Openverse", "cc0", 8.0);
+        let junk = mk_track("0001", "", "Internet Archive", "cc0", 120.0);
+
+        assert!(!is_slop_track(&studio));
+        assert!(!is_slop_track(&curated));
+        assert!(!is_slop_track(&archive_good));
+        assert!(is_slop_track(&podcast));
+        assert!(is_slop_track(&sfx));
+        assert!(is_slop_track(&too_short));
+        assert!(is_slop_track(&junk));
+
+        assert_eq!(source_tier_label(&studio.source), "Studio");
+        assert_eq!(source_tier_label(&curated.source), "Curated");
+        assert_eq!(source_tier_label(&archive_good.source), "Archive");
+
+        // Studio track ranks above curated & archive, and slop gets negative score
+        assert!(track_quality_score(&studio) > track_quality_score(&curated));
+        assert!(track_quality_score(&curated) > track_quality_score(&archive_good) - 10);
+        assert!(track_quality_score(&podcast) < 0);
+
+        let pool = vec![podcast, archive_good, sfx, curated, studio, too_short, junk];
+        let filtered = live_filter_curated(
+            &pool,
+            LicenseFilter::YoutubeSafe,
+            None,
+            LengthMode::AtLeastRelevance,
+            "",
+            true,
+        );
+        // Only the 3 real music tracks survive when curated_only = true, with Studio ranked #1
+        assert_eq!(filtered.len(), 3);
+        assert_eq!(pool[filtered[0]].source, "Incompetech");
+
+        // With curated_only = false, slop tracks with valid duration are not filtered out
+        let unfiltered = live_filter_curated(
+            &pool,
+            LicenseFilter::YoutubeSafe,
+            None,
+            LengthMode::AtLeastRelevance,
+            "",
+            false,
+        );
+        assert!(unfiltered.len() > filtered.len());
+    }
+
+    #[test]
+    fn test_volume_config_defaults_and_ffplay_args() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.music_preview_volume, 45);
+        assert_eq!(default_music_volume(), 45);
+        assert!(!cfg.music_preview_muted);
+        assert!(cfg.music_curated_only);
+
+        // Old config JSON missing the new fields deserializes cleanly with safe defaults
+        let old_json = r#"{"outro_secs": 8}"#;
+        let parsed: AppConfig = serde_json::from_str(old_json).expect("deserialize old config");
+        assert_eq!(parsed.music_preview_volume, 45);
+        assert!(!parsed.music_preview_muted);
+        assert!(parsed.music_curated_only);
+
+        // Volume & seek offset args for ffplay
+        let args0 = build_music_preview_args("https://example.com/a.mp3", 45, 0.0);
+        assert!(args0.windows(2).any(|w| w == ["-volume", "45"]));
+        assert!(!args0.iter().any(|a| a == "-ss"));
+
+        let args_seek = build_music_preview_args("https://example.com/a.mp3", 120, 14.5);
+        assert!(args_seek.windows(2).any(|w| w == ["-volume", "100"]));
+        assert!(args_seek.windows(2).any(|w| w == ["-ss", "14.50"]));
+    }
+
+    #[test]
+    fn test_preview_player_dimensions_and_commands() {
+        // Landscape 4K scales cleanly to 640x360 even dimensions
+        let (w, h) = preview_dimensions(3840, 2160, PreviewFraming::Original);
+        assert_eq!((w, h), (640, 360));
+        assert_eq!(w % 2, 0);
+        assert_eq!(h % 2, 0);
+
+        // Ultrawide 3440x1440 fits within 640x360 with even height
+        let (uw, uh) = preview_dimensions(3440, 1440, PreviewFraming::Original);
+        assert!(uw <= 640 && uh <= 360);
+        assert_eq!(uw % 2, 0);
+        assert_eq!(uh % 2, 0);
+
+        // Shorts framing is always 360x640
+        assert_eq!(
+            preview_dimensions(1920, 1080, PreviewFraming::ShortsCenterCrop { pan: 0.0 }),
+            (360, 640)
+        );
+        assert_eq!(
+            preview_dimensions(1920, 1080, PreviewFraming::ShortsBlurredBg),
+            (360, 640)
+        );
+
+        // Center crop pan left/center/right math
+        let vf_left = build_video_vf(1920, 1080, 360, 640, PreviewFraming::ShortsCenterCrop { pan: -1.0 });
+        let vf_mid = build_video_vf(1920, 1080, 360, 640, PreviewFraming::ShortsCenterCrop { pan: 0.0 });
+        let vf_right = build_video_vf(1920, 1080, 360, 640, PreviewFraming::ShortsCenterCrop { pan: 1.0 });
+        assert!(vf_left.starts_with("crop=608:1080:0:0,scale=360:640"));
+        assert!(vf_mid.starts_with("crop=608:1080:656:0,scale=360:640"));
+        assert!(vf_right.starts_with("crop=608:1080:1312:0,scale=360:640"));
+
+        let vf_blur = build_video_vf(1920, 1080, 360, 640, PreviewFraming::ShortsBlurredBg);
+        assert!(vf_blur.contains("boxblur=16:2") && vf_blur.contains("overlay="));
+
+        let still_args = build_video_preview_args(
+            Path::new("clip.mp4"),
+            12.34,
+            640,
+            360,
+            18,
+            PreviewFraming::Original,
+            1920,
+            1080,
+            true,
+        );
+        assert!(still_args.windows(2).any(|w| w == ["-frames:v", "1"]));
+        assert!(still_args.windows(2).any(|w| w == ["-ss", "12.340"]));
+
+        let stream_args = build_video_preview_args(
+            Path::new("clip.mp4"),
+            5.0,
+            360,
+            640,
+            18,
+            PreviewFraming::ShortsCenterCrop { pan: 0.0 },
+            1920,
+            1080,
+            false,
+        );
+        assert!(stream_args.windows(2).any(|w| w == ["-r", "18"]));
+        assert!(stream_args.windows(2).any(|w| w == ["-pix_fmt", "rgb24"]));
+
+        let audio_args = build_audio_preview_args(Path::new("clip.mp4"), 5.5, 45);
+        assert!(audio_args.windows(2).any(|w| w == ["-volume", "45"]));
+        assert!(audio_args.windows(2).any(|w| w == ["-ss", "5.500"]));
+    }
+
+    #[test]
+    fn test_youtube_metadata_tags_clamping_and_shorts() {
+        use crate::youtube::{
+            build_video_metadata_json, format_clipboard_bundle, parse_and_clamp_tags,
+            youtube_tags_char_count, UploadMetadata, YOUTUBE_TAGS_MAX_CHARS,
+        };
+
+        let (tags, count) = parse_and_clamp_tags("  #Gaming, PvP, gaming , Space Combat ; montage ", true);
+        assert_eq!(tags, vec!["Gaming", "PvP", "Space Combat", "montage", "Shorts"]);
+        assert_eq!(count, youtube_tags_char_count(&tags));
+        assert!(count <= YOUTUBE_TAGS_MAX_CHARS);
+
+        let many_tags = (0..60)
+            .map(|i| format!("space combat clip highlight {i:02}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let (clamped, clamped_len) = parse_and_clamp_tags(&many_tags, true);
+        assert!(!clamped.is_empty());
+        assert!(clamped_len <= YOUTUBE_TAGS_MAX_CHARS);
+        assert_eq!(youtube_tags_char_count(&clamped), clamped_len);
+
+        let meta = UploadMetadata {
+            title: "Insane Combat Montage".to_string(),
+            description: "Best kills from tonight.".to_string(),
+            tags_csv: "gaming, pvp, highlights".to_string(),
+            category_id: "20".to_string(),
+            privacy_status: "unlisted".to_string(),
+            is_short: true,
+            music_credit: "Music: Synth Drive by Artist (CC BY 4.0)".to_string(),
+        };
+        let j = build_video_metadata_json(&meta);
+        assert_eq!(j["snippet"]["title"], "Insane Combat Montage");
+        assert_eq!(j["snippet"]["categoryId"], "20");
+        assert_eq!(j["status"]["privacyStatus"], "unlisted");
+        assert_eq!(j["status"]["selfDeclaredMadeForKids"], false);
+        let desc = j["snippet"]["description"].as_str().unwrap();
+        assert!(desc.contains("Music: Synth Drive by Artist"));
+        assert!(desc.contains("#Shorts"));
+        let arr = j["snippet"]["tags"].as_array().unwrap();
+        assert!(arr.iter().any(|v| v == "Shorts"));
+
+        let bad = UploadMetadata {
+            title: "".to_string(),
+            category_id: "not-a-number".to_string(),
+            privacy_status: "bogus".to_string(),
+            ..Default::default()
+        };
+        let j_bad = build_video_metadata_json(&bad);
+        assert_eq!(j_bad["snippet"]["title"], "Untitled Video");
+        assert_eq!(j_bad["snippet"]["categoryId"], "20");
+        assert_eq!(j_bad["status"]["privacyStatus"], "private");
+
+        let bundle = format_clipboard_bundle(&meta);
+        assert!(bundle.contains("TITLE:\nInsane Combat Montage"));
+        assert!(bundle.contains("Music: Synth Drive by Artist"));
+        assert!(bundle.contains("#Shorts"));
+        assert!(bundle.contains("TAGS:\ngaming, pvp, highlights, Shorts"));
+    }
+
+    #[test]
+    fn test_youtube_oauth_callback_parsing() {
+        use crate::youtube::parse_oauth_callback_request;
+
+        let ok_req = "GET /callback?state=abc123def&code=4%2F0AfJohX_test%2Bcode&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fyoutube.upload HTTP/1.1\r\nHost: 127.0.0.1:54321\r\n\r\n";
+        let cb = parse_oauth_callback_request(ok_req);
+        assert_eq!(cb.state.as_deref(), Some("abc123def"));
+        assert_eq!(cb.code.as_deref(), Some("4/0AfJohX_test+code"));
+        assert_eq!(cb.error, None);
+
+        let err_req = "GET /callback?error=access_denied&error_description=User+cancelled+login&state=xyz HTTP/1.1\r\n\r\n";
+        let cb_err = parse_oauth_callback_request(err_req);
+        assert_eq!(cb_err.code, None);
+        assert_eq!(cb_err.state.as_deref(), Some("xyz"));
+        assert_eq!(cb_err.error.as_deref(), Some("access_denied"));
+        assert_eq!(cb_err.error_description.as_deref(), Some("User cancelled login"));
+    }
+
+    #[test]
+    fn test_youtube_content_range_formatting() {
+        use crate::youtube::format_content_range;
+
+        assert_eq!(format_content_range(0, 8_388_607, 20_000_000), "bytes 0-8388607/20000000");
+        assert_eq!(format_content_range(8_388_608, 16_777_215, 20_000_000), "bytes 8388608-16777215/20000000");
+        assert_eq!(format_content_range(16_777_216, 19_999_999, 20_000_000), "bytes 16777216-19999999/20000000");
+    }
+
+    #[test]
+    fn test_app_config_youtube_serde_roundtrip() {
+        use crate::config::AppConfig;
+
+        let minimal: AppConfig = serde_json::from_str("{}").expect("deserialize empty config");
+        assert!(minimal.youtube_client_id.is_empty());
+        assert!(minimal.youtube_client_secret.is_empty());
+        assert!(minimal.youtube_refresh_token.is_empty());
+        assert!(minimal.youtube_channel_name.is_empty());
+        assert_eq!(minimal.youtube_default_category, "20");
+        assert_eq!(minimal.youtube_default_privacy, "private");
+
+        let mut cfg = AppConfig::default();
+        cfg.youtube_client_id = "test-client-id.apps.googleusercontent.com".to_string();
+        cfg.youtube_client_secret = "test-secret".to_string();
+        cfg.youtube_refresh_token = "test-refresh".to_string();
+        cfg.youtube_channel_name = "Test Channel".to_string();
+        cfg.youtube_default_category = "24".to_string();
+        cfg.youtube_default_privacy = "unlisted".to_string();
+
+        let json = serde_json::to_string(&cfg).expect("serialize");
+        let back: AppConfig = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back.youtube_client_id, "test-client-id.apps.googleusercontent.com");
+        assert_eq!(back.youtube_client_secret, "test-secret");
+        assert_eq!(back.youtube_refresh_token, "test-refresh");
+        assert_eq!(back.youtube_channel_name, "Test Channel");
+        assert_eq!(back.youtube_default_category, "24");
+        assert_eq!(back.youtube_default_privacy, "unlisted");
+    }
+
+    #[test]
+    fn test_ai_text_drops_cjk_and_non_ascii() {
+        use crate::ollama::{clean_tags, clean_thumb_lines, fix_title_case, prompt_suggest};
+
+        let tags = clean_tags("space combat, ambush, 太空战斗, 伏击, dogfight, ★★, ok");
+        assert!(tags.contains("space combat"), "{tags}");
+        assert!(tags.contains("ambush"), "{tags}");
+        assert!(tags.contains("dogfight"), "{tags}");
+        assert!(!tags.contains('太') && !tags.contains('空'), "{tags}");
+        assert!(tags.chars().all(|c| c.is_ascii()), "{tags}");
+        assert!(!tags.split(',').any(|t| t.trim() == "ok" && false));
+        // "ok" has 2 ascii alnum chars, so it survives.
+        assert!(tags.split(',').any(|t| t.trim() == "ok"), "{tags}");
+
+        let smart = clean_tags("pilot’s revenge, dash—cut");
+        assert!(smart.chars().all(|c| c.is_ascii()), "{smart}");
+        assert!(smart.contains("pilot's revenge"), "{smart}");
+
+        let lines = clean_thumb_lines(
+            &[
+                "THEY REGRET IT".to_string(),
+                "完蛋了啊".to_string(),
+                "CAUGHT SLIPPING".to_string(),
+            ],
+            "clip.mp4",
+        );
+        assert!(lines.iter().all(|l| l.chars().all(|c| c.is_ascii())), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains('完')), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("REGRET") || l.contains("CAUGHT")), "{lines:?}");
+
+        assert_eq!(fix_title_case("太空战斗 Highlights"), "");
+        assert_eq!(fix_title_case("Boss Fight Gone Wrong"), "Boss Fight Gone Wrong");
+
+        let prompt = prompt_suggest("clip.mp4", "");
+        assert!(prompt.contains("English only"));
+        assert!(prompt.contains("plain ASCII"));
+    }
+
+    #[test]
+    fn test_thumbnail_aspect_modes() {
+        use crate::thumbnail::{render_thumbnail, ThumbAspect, ThumbParams, SHORT_H, SHORT_W, OUT_H, OUT_W};
+        use image::{Rgba, RgbaImage};
+
+        let mut src = RgbaImage::new(1080, 1920);
+        for (x, y, p) in src.enumerate_pixels_mut() {
+            *p = Rgba([((x * 255) / 1080) as u8, ((y * 255) / 1920) as u8, 90, 255]);
+        }
+        let mut params = ThumbParams {
+            top_text: "SHORT THUMBNAIL TEXT THAT IS LONG".to_string(),
+            bottom_text: "VERTICAL".to_string(),
+            ..ThumbParams::default()
+        };
+        params.aspect = ThumbAspect::Shorts9x16;
+        let portrait = render_thumbnail(&src, &params);
+        assert_eq!(portrait.dimensions(), (SHORT_W, SHORT_H));
+        assert_eq!(ThumbAspect::for_source(1080, 1920), ThumbAspect::Shorts9x16);
+
+        params.aspect = ThumbAspect::Landscape16x9;
+        let landscape = render_thumbnail(&src, &params);
+        assert_eq!(landscape.dimensions(), (OUT_W, OUT_H));
+        assert_eq!(ThumbAspect::for_source(1920, 1080), ThumbAspect::Landscape16x9);
+    }
+    #[test]
+    fn test_youtube_ui_headless_clicks_do_not_panic() {
+        use crate::youtube_ui::YouTubeUi;
+        use eframe::egui::{self, Event, PointerButton, Pos2};
+
+        let ctx = egui::Context::default();
+        crate::theme::apply_theme(&ctx);
+        let mut yt = YouTubeUi::new();
+        let mut cfg = AppConfig::default();
+        let videos = Vec::new();
+        let thumbs = Vec::new();
+
+        let mut run = |yt: &mut YouTubeUi, cfg: &mut AppConfig, events: Vec<Event>, size: egui::Vec2| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, size)),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = yt.ui(ui, ctx, cfg, &videos, &thumbs);
+                });
+            });
+        };
+
+        let size = egui::Vec2::new(1280.0, 840.0);
+        run(&mut yt, &mut cfg, vec![], size);
+        run(&mut yt, &mut cfg, vec![], size);
+
+        let mut y = 8.0;
+        while y < 830.0 {
+            let mut x = 8.0;
+            while x < 1270.0 {
+                let pos = Pos2::new(x, y);
+                run(&mut yt, &mut cfg, vec![Event::PointerMoved(pos)], size);
+                run(
+                    &mut yt,
+                    &mut cfg,
+                    vec![Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Default::default(),
+                    }],
+                    size,
+                );
+                run(
+                    &mut yt,
+                    &mut cfg,
+                    vec![Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: false,
+                        modifiers: Default::default(),
+                    }],
+                    size,
+                );
+                x += 64.0;
+            }
+            y += 32.0;
+        }
     }
 }

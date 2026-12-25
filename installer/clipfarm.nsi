@@ -20,7 +20,7 @@ ManifestDPIAware true
   !define OUTFILE "..\..\clipfarm-release\ClipFarm-Setup.exe"
 !endif
 !ifndef APPVERSION
-  !define APPVERSION "0.1.1"
+  !define APPVERSION "0.2.0"
 !endif
 
 !define APPNAME "ClipFarm"
@@ -34,6 +34,8 @@ SetCompressor /SOLID lzma
 
 !include "MUI2.nsh"
 
+!define MUI_ICON "..\assets\clipfarm.ico"
+!define MUI_UNICON "..\assets\clipfarm.ico"
 !define MUI_ABORTWARNING
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY

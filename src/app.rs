@@ -14,7 +14,7 @@ use crate::stitch::{run_stitch, ClipSegment, StitchJob};
 use crate::thumbnail::{
     decode_png_rgba, discover_fonts, is_ultrawide, render_thumbnail, save_thumbnail_jpg,
     save_thumbnail_jpg_to,
-    solid_placeholder, FontInfo, ThumbParams, TEXT_COLORS,
+    solid_placeholder, FontInfo, ThumbAspect, ThumbParams, TEXT_COLORS,
 };
 use eframe::egui::{self, Color32, ColorImage, RichText, TextureHandle, TextureOptions, Vec2};
 use image::RgbaImage;
@@ -24,12 +24,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 
-const BG_DARK: Color32 = Color32::from_rgb(24, 24, 29);
-const PANEL_DARK: Color32 = Color32::from_rgb(34, 34, 41);
-const ACCENT: Color32 = Color32::from_rgb(255, 113, 0);
-const TEXT_MUTED: Color32 = Color32::from_rgb(154, 154, 165);
-const COLOR_OK: Color32 = Color32::from_rgb(107, 214, 138);
-const COLOR_ERR: Color32 = Color32::from_rgb(255, 107, 107);
+use crate::preview_player::{PreviewFraming, VideoPreviewPlayer};
+use crate::theme::{
+    banner_frame, card_frame, nav_tab, pill, primary_cta, row_frame, step_header, ACCENT,
+    BG_OBSIDIAN as BG_DARK, CARD_BG as PANEL_DARK, COLOR_AI, COLOR_ERR, COLOR_INFO, COLOR_OK,
+    COLOR_WARN, TEXT_MAIN, TEXT_MUTED,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -37,6 +37,8 @@ enum Tab {
     MyVideos,
     Thumbnail,
     Music,
+    Shorts,
+    YouTube,
 }
 
 enum BgEvent {
@@ -155,6 +157,8 @@ pub struct ClipFarmApp {
 
     // Tab 4: Music Library
     music: crate::music_ui::MusicUi,
+    shorts: crate::shorts_ui::ShortsUi,
+    youtube: crate::youtube_ui::YouTubeUi,
 
     // Optional local AI (Ollama)
     ollama_models: Vec<String>,
@@ -175,6 +179,14 @@ pub struct ClipFarmApp {
     ai_opener_cancel: Arc<AtomicBool>,
     ai_thumb_started: Option<std::time::Instant>,
     ai_opener_started: Option<std::time::Instant>,
+
+    // In-app playable video previews & AI clip badges
+    stitcher_player: VideoPreviewPlayer,
+    my_videos_player: VideoPreviewPlayer,
+    thumb_player: VideoPreviewPlayer,
+    thumb_live_mode: bool,
+    ai_clip_badges: HashMap<PathBuf, (String, String)>,
+    logo_tex: Option<TextureHandle>,
 }
 
 impl ClipFarmApp {
@@ -239,6 +251,8 @@ impl ClipFarmApp {
             status_msg: "Ready.".to_string(),
             status_is_err: false,
             music: crate::music_ui::MusicUi::new(),
+            shorts: crate::shorts_ui::ShortsUi::new(),
+            youtube: crate::youtube_ui::YouTubeUi::new(),
             ollama_models: Vec::new(),
             ollama_detected: None,
             ollama_probing: false,
@@ -256,6 +270,12 @@ impl ClipFarmApp {
             ai_opener_cancel: Arc::new(AtomicBool::new(false)),
             ai_thumb_started: None,
             ai_opener_started: None,
+            stitcher_player: VideoPreviewPlayer::new("stitcher_live_preview"),
+            my_videos_player: VideoPreviewPlayer::new("my_videos_live_preview"),
+            thumb_player: VideoPreviewPlayer::new("thumb_live_preview"),
+            thumb_live_mode: false,
+            ai_clip_badges: HashMap::new(),
+            logo_tex: image::load_from_memory(include_bytes!("../assets/clipfarm.png")).ok().map(|im| rgba_to_tex(&cc.egui_ctx, "clipfarm_logo", &im.into_rgba8())),
         };
 
         app.spawn_encoder_detection();
@@ -563,6 +583,21 @@ impl ClipFarmApp {
         self.load_thumbnail_video(path);
     }
 
+    fn open_in_youtube_upload(
+        &mut self,
+        path: PathBuf,
+        is_short: bool,
+        suggested_title: Option<String>,
+        suggested_tags: Option<String>,
+        music_credit: Option<String>,
+    ) {
+        self.stop_all_previews();
+        self.refresh_compiled();
+        self.youtube
+            .load_video(path, is_short, suggested_title, suggested_tags, music_credit);
+        self.tab = Tab::YouTube;
+    }
+
     fn load_thumbnail_video(&mut self, path: PathBuf) {
         let Some(fp) = self.tools.ffprobe.clone() else {
             self.set_status("FFprobe not found. Please locate ffmpeg/ffprobe in Settings.", true);
@@ -843,6 +878,14 @@ impl ClipFarmApp {
         });
     }
 
+    fn stop_all_previews(&mut self) {
+        self.stitcher_player.stop();
+        self.my_videos_player.stop();
+        self.thumb_player.stop();
+        self.shorts.stop_preview();
+        self.music.stop_preview();
+    }
+
     fn render_music_tab(&mut self, ui: &mut egui::Ui) {
         let stitcher_total = {
             let segs = self.compute_effective_segments();
@@ -856,14 +899,20 @@ impl ClipFarmApp {
             let total = (raw_sum - xfade_overlap).max(0.0) + if n > 0 { self.config.outro_secs as f64 } else { 0.0 };
             if n > 0 && total > 0.0 { Some(total) } else { None }
         };
-        let actions = self.music.ui(
+        let (actions, cfg_changed) = self.music.ui(
             ui,
             &self.config.music_dir.clone(),
             self.tools.ffplay.as_deref(),
             self.tools.ffprobe.clone(),
             self.tools.ffmpeg.clone(),
             stitcher_total,
+            &mut self.config.music_preview_volume,
+            &mut self.config.music_preview_muted,
+            &mut self.config.music_curated_only,
         );
+        if cfg_changed {
+            self.config.save();
+        }
         for a in actions {
             match a {
                 crate::music_ui::MusicAction::Status(msg, err) => self.set_status(&msg, err),
@@ -1057,7 +1106,29 @@ impl ClipFarmApp {
                 }
                 BgEvent::ThumbVideoLoaded { path, info } => {
                     if self.thumb_video.as_ref() == Some(&path) {
-                        self.thumb_time = (info.duration * 0.25).clamp(0.0, info.duration);
+                        let aspect = ThumbAspect::for_source(info.width, info.height);
+                        if self.thumb_params.aspect != aspect {
+                            self.thumb_params.aspect = aspect;
+                            self.thumb_dirty = true;
+                        }
+                        let start_t = (info.duration * 0.25).clamp(0.0, info.duration);
+                        self.thumb_time = start_t;
+                        self.thumb_player.load(
+                            path.clone(),
+                            Some(&info),
+                            PreviewFraming::Original,
+                            &self.tools,
+                            self.config.music_preview_volume,
+                            self.config.music_preview_muted,
+                            false,
+                        );
+                        self.thumb_player.seek_to(
+                            start_t,
+                            &self.tools,
+                            self.config.music_preview_volume,
+                            self.config.music_preview_muted,
+                            false,
+                        );
                         self.thumb_info = Some(info);
                     }
                 }
@@ -1185,11 +1256,36 @@ impl ClipFarmApp {
                             };
                             let fixed = if out.repaired { " (filled in clips the AI skipped)" } else { "" };
                             self.ai_opener_err = false;
-                            let verb = if changed { "AI ordered clips" } else { "AI kept the current order" };
+                            self.ai_clip_badges.clear();
+                            let reason_tip = if out.reason.is_empty() {
+                                "Ordered by local AI for hook -> escalation -> finale pacing".to_string()
+                            } else {
+                                out.reason.clone()
+                            };
+                            let ordered_paths: Vec<PathBuf> = out
+                                .order
+                                .iter()
+                                .filter_map(|&idx| out.candidates.get(idx).cloned())
+                                .collect();
+                            for (pos, p) in ordered_paths.iter().enumerate() {
+                                let label = if pos == 0 {
+                                    "#1 Hook"
+                                } else if pos + 1 == ordered_paths.len() && ordered_paths.len() >= 2 {
+                                    "Finale"
+                                } else {
+                                    "AI Pick"
+                                };
+                                self.ai_clip_badges.insert(p.clone(), (label.to_string(), reason_tip.clone()));
+                            }
+                            let verb = if changed {
+                                format!("AI ordered {} clips (best hook first -> biggest finale)", ordered_paths.len())
+                            } else {
+                                "AI kept the current order".to_string()
+                            };
                             self.ai_opener_status = if out.reason.is_empty() {
                                 format!("{verb}: {seq}{extra}{fixed}")
                             } else {
-                                format!("{verb}: {seq}{extra}{fixed} - {}", out.reason)
+                                format!("{verb} — {}", out.reason)
                             };
                         }
                         Err(e) if e == "Cancelled." => {
@@ -1212,7 +1308,15 @@ impl ClipFarmApp {
                                 if let Some(pos) = self.clips.iter().position(|c| c.path == chosen) {
                                     let clip = self.clips.remove(pos);
                                     let name = clip.name.clone();
+                                    let chosen_path = clip.path.clone();
                                     self.clips.insert(0, clip);
+                                    self.ai_clip_badges.clear();
+                                    let tip = if out.reason.is_empty() {
+                                        "Picked by local AI as strongest opening hook".to_string()
+                                    } else {
+                                        out.reason.clone()
+                                    };
+                                    self.ai_clip_badges.insert(chosen_path, ("#1 Hook".to_string(), tip));
                                     self.ai_opener_err = false;
                                     let extra = if out.candidates.len() < self.clips.iter().filter(|c| c.included).count() {
                                         format!(" (checked first {} included clips)", out.candidates.len())
@@ -1255,57 +1359,68 @@ impl ClipFarmApp {
     }
 
     fn render_top_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
-            ui.add_space(4.0);
+        egui::TopBottomPanel::top("top_bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(crate::theme::BG_ELEVATED)
+                    .stroke(egui::Stroke::new(1.0, crate::theme::BORDER_SUBTLE))
+                    .inner_margin(egui::Margin::symmetric(12, 8)),
+            )
+            .show(ctx, |ui| {
             ui.horizontal(|ui| {
+                if let Some(ref logo) = self.logo_tex {
+                    ui.image((logo.id(), Vec2::new(26.0, 26.0)));
+                }
                 ui.label(
                     RichText::new("CLIPFARM")
-                        .size(20.0)
+                        .size(19.0)
                         .strong()
                         .color(ACCENT),
                 );
-                ui.separator();
+                pill(ui, "STUDIO", ACCENT);
+                ui.add_space(6.0);
 
                 for (t, label) in [
                     (Tab::Stitcher, "Clip Stitcher"),
-                    (Tab::MyVideos, "My Videos"),
-                    (Tab::Thumbnail, "Thumbnail Maker"),
+                    (Tab::Shorts, "Shorts Remix"),
                     (Tab::Music, "Music Library"),
+                    (Tab::MyVideos, "My Videos"),
+                    (Tab::Thumbnail, "Thumbnails"),
+                    (Tab::YouTube, "YouTube Upload"),
                 ] {
-                    let selected = self.tab == t;
-                    let btn = egui::Button::new(
-                        RichText::new(label)
-                            .size(14.0)
-                            .strong()
-                            .color(if selected { Color32::BLACK } else { Color32::WHITE }),
-                    )
-                    .fill(if selected { ACCENT } else { PANEL_DARK });
-                    if ui.add(btn).clicked() {
+                    if nav_tab(ui, self.tab == t, label).clicked() && self.tab != t {
+                        self.stop_all_previews();
                         self.tab = t;
-                        if t == Tab::MyVideos {
+                        if matches!(t, Tab::MyVideos | Tab::YouTube) {
                             self.refresh_compiled();
+                        }
+                        if t == Tab::Shorts {
+                            self.shorts.refresh_music_tracks(&self.config.music_dir, true);
                         }
                     }
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let settings_btn = egui::Button::new(if self.show_settings {
-                        "Hide Folders & Settings"
+                    let settings_btn = if self.show_settings {
+                        egui::Button::new(RichText::new("Close Settings").strong().color(Color32::BLACK))
+                            .fill(ACCENT)
                     } else {
-                        "Folders & Settings"
-                    });
+                        egui::Button::new("Settings")
+                    };
                     if ui.add(settings_btn).clicked() {
                         self.show_settings = !self.show_settings;
                     }
-                    ui.separator();
-                    ui.label(
-                        RichText::new(format!("GPU: {}", self.detected_encoder.display_label()))
-                            .size(12.0)
-                            .color(COLOR_OK),
-                    );
+                    if self.ai_on() {
+                        let ai_ok = self.ollama_detected == Some(true);
+                        pill(
+                            ui,
+                            if ai_ok { "AI Ready" } else { "AI Enabled" },
+                            if ai_ok { COLOR_AI } else { COLOR_WARN },
+                        );
+                    }
+                    pill(ui, &format!("GPU: {}", self.detected_encoder.display_label()), COLOR_OK);
                 });
             });
-            ui.add_space(4.0);
 
             if !self.tools.ready() {
                 egui::Frame::new()
@@ -1885,18 +2000,10 @@ impl ClipFarmApp {
                     ui.add_space(10.0);
 
                     // Stitch button + progress
-                    let stitch_btn = egui::Button::new(
-                        RichText::new(if self.stitching {
-                            "STITCHING..."
-                        } else {
-                            "STITCH VIDEO"
-                        })
-                        .size(16.0)
-                        .strong()
-                        .color(Color32::BLACK),
-                    )
-                    .fill(ACCENT)
-                    .min_size(Vec2::new(ui.available_width(), 38.0));
+                    let stitch_btn = primary_cta(
+                        if self.stitching { "EXPORTING..." } else { "EXPORT VIDEO" },
+                        ui.available_width(),
+                    );
 
                     if ui
                         .add_enabled(!self.stitching && self.tools.ready(), stitch_btn)
@@ -1918,7 +2025,8 @@ impl ClipFarmApp {
                     }
 
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
+                    let mut stitch_upload_req: Option<PathBuf> = None;
+                    ui.horizontal_wrapped(|ui| {
                         if ui.button("Open Output Folder").clicked() {
                             open_folder_in_explorer(&self.config.output_dir);
                         }
@@ -1926,8 +2034,28 @@ impl ClipFarmApp {
                             if ui.button("Reveal Last Video").clicked() {
                                 reveal_file_in_explorer(last);
                             }
+                            let yt_btn = egui::Button::new(
+                                RichText::new("Upload to YouTube")
+                                    .strong()
+                                    .color(Color32::BLACK),
+                            )
+                            .fill(ACCENT);
+                            if ui.add(yt_btn).clicked() {
+                                stitch_upload_req = Some(last.clone());
+                            }
                         }
                     });
+                    if let Some(p) = stitch_upload_req {
+                        let title = (!self.ai_title.trim().is_empty()).then(|| self.ai_title.clone());
+                        let tags = (!self.ai_tags.trim().is_empty()).then(|| self.ai_tags.clone());
+                        let credit = self
+                            .music_path
+                            .as_ref()
+                            .and_then(|mp| crate::music::read_sidecar(mp))
+                            .map(|m| m.attribution)
+                            .filter(|s| !s.trim().is_empty());
+                        self.open_in_youtube_upload(p, false, title, tags, credit);
+                    }
                 });
             });
 
@@ -2038,93 +2166,153 @@ impl ClipFarmApp {
                 (raw_sum - xfade_overlap).max(0.0) + self.config.outro_secs as f64
             };
 
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Include All").clicked() {
-                    for c in &mut self.clips {
-                        c.included = true;
-                    }
-                }
-                if ui.button("Include None").clicked() {
-                    for c in &mut self.clips {
-                        c.included = false;
-                    }
-                }
-                ui.menu_button("Auto-order v", |ui| {
-                    for preset in AutoOrderPreset::ALL {
-                        if ui.button(preset.label()).clicked() {
-                            apply_auto_order(&mut self.clips, preset);
-                            self.set_status(&format!("Reordered: {}", preset.label()), false);
-                            ui.close_menu();
-                        }
-                    }
-                });
-                if self.ai_on() {
-                    let n_inc = self.clips.iter().filter(|c| c.included).count();
-                    if ui
-                        .add_enabled(
-                            !self.ai_opener_busy && !self.stitching && n_inc >= 2,
-                            egui::Button::new(if self.ai_opener_busy { "AI thinking..." } else { "AI Pick Opener Hook" }),
-                        )
-                        .on_hover_text("Local AI finds the peak-action moment in each included clip (up to 8) and moves the strongest opener to #1")
-                        .clicked()
-                    {
-                        self.start_ai_opener();
-                    }
-                    if ui
-                        .add_enabled(
-                            !self.ai_opener_busy && !self.stitching && n_inc >= 2,
-                            egui::Button::new("AI Order Clips"),
-                        )
-                        .on_hover_text("Local AI looks at the peak moment of each included clip (up to 12) and reorders them for pacing: strong opener, escalating middle, biggest finale. Excluded clips stay put.")
-                        .clicked()
-                    {
-                        self.start_ai_order();
-                    }
-                    if self.ai_opener_busy {
-                        ui.spinner();
-                        ui.label(RichText::new(Self::ai_elapsed_label(self.ai_opener_started)).size(12.0).color(TEXT_MUTED));
-                        if ui.button("Cancel").clicked() {
-                            self.ai_opener_cancel.store(true, Ordering::Relaxed);
-                            self.ai_opener_status = "Cancelling...".to_string();
-                        }
-                    }
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "{included_count}/{} clips  |  Est. Total: {}",
-                            self.clips.len(),
-                            fmt_total_dur(total_secs)
-                        ))
-                        .strong()
-                        .color(ACCENT),
+            // Step 1/2: Ordering & AI Card
+            card_frame().show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    step_header(ui, 1, "Clips & Order", "");
+                    pill(
+                        ui,
+                        &format!("{included_count}/{} included", self.clips.len()),
+                        COLOR_INFO,
                     );
+                    pill(ui, &format!("Est. {}", fmt_total_dur(total_secs)), ACCENT);
                 });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Include All").clicked() {
+                        for c in &mut self.clips {
+                            c.included = true;
+                        }
+                    }
+                    if ui.button("Clear All").clicked() {
+                        for c in &mut self.clips {
+                            c.included = false;
+                        }
+                    }
+                    ui.separator();
+                    ui.menu_button("Sort Order v", |ui| {
+                        for preset in AutoOrderPreset::ALL {
+                            if ui.button(preset.label()).clicked() {
+                                apply_auto_order(&mut self.clips, preset);
+                                self.ai_clip_badges.clear();
+                                self.ai_opener_status.clear();
+                                self.set_status(&format!("Sorted: {}", preset.label()), false);
+                                ui.close_menu();
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("Reorder clips by date, length, shuffle, or action flow");
+
+                    if self.ai_on() {
+                        ui.separator();
+                        pill(ui, "LOCAL AI", COLOR_AI);
+                        let n_inc = self.clips.iter().filter(|c| c.included).count();
+                        if ui
+                            .add_enabled(
+                                !self.ai_opener_busy && !self.stitching && n_inc >= 2,
+                                egui::Button::new(if self.ai_opener_busy { "AI thinking..." } else { "AI Pick #1 Hook" }),
+                            )
+                            .on_hover_text("Inspects up to 8 included clips and moves the strongest opener hook to #1")
+                            .clicked()
+                        {
+                            self.start_ai_opener();
+                        }
+                        if ui
+                            .add_enabled(
+                                !self.ai_opener_busy && !self.stitching && n_inc >= 2,
+                                egui::Button::new("AI Order All"),
+                            )
+                            .on_hover_text("Arranges included clips into a montage arc: best opener -> rising action -> biggest finale")
+                            .clicked()
+                        {
+                            self.start_ai_order();
+                        }
+                        if self.ai_opener_busy {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new(Self::ai_elapsed_label(self.ai_opener_started))
+                                    .size(12.0)
+                                    .color(COLOR_AI),
+                            );
+                            if ui.button("Cancel").clicked() {
+                                self.ai_opener_cancel.store(true, Ordering::Relaxed);
+                                self.ai_opener_status = "Cancelling...".to_string();
+                            }
+                        }
+                    }
+                });
+
+                if self.ai_on() && !self.ai_opener_status.is_empty() {
+                    ui.add_space(6.0);
+                    banner_frame(if self.ai_opener_err { COLOR_ERR } else { COLOR_OK }).show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(&self.ai_opener_status)
+                                    .size(12.0)
+                                    .color(if self.ai_opener_err { COLOR_ERR } else { COLOR_OK }),
+                            );
+                            if ui.small_button("Dismiss").clicked() {
+                                self.ai_opener_status.clear();
+                            }
+                        });
+                    });
+                }
             });
 
-            if self.ai_on() && !self.ai_opener_status.is_empty() {
-                ui.label(
-                    RichText::new(&self.ai_opener_status)
-                        .size(12.0)
-                        .color(if self.ai_opener_err { COLOR_ERR } else { COLOR_OK }),
-                );
+            // Inline playable preview drawer when user clicks Play on a clip
+            if let Some(src_path) = self.stitcher_player.source().map(|p| p.to_path_buf()) {
+                ui.add_space(6.0);
+                card_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        pill(ui, "LIVE PREVIEW", ACCENT);
+                        ui.label(
+                            RichText::new(
+                                src_path
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("clip"),
+                            )
+                            .strong()
+                            .color(TEXT_MAIN),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Close Preview").clicked() {
+                                self.stitcher_player.clear();
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    let w = ui.available_width().min(520.0).max(280.0);
+                    let h = (w * 9.0 / 16.0).min(240.0);
+                    let pctx = ui.ctx().clone();
+                    self.stitcher_player.ui(
+                        ui,
+                        &pctx,
+                        &self.tools,
+                        self.config.music_preview_volume,
+                        self.config.music_preview_muted,
+                        Vec2::new(w, h),
+                        false,
+                    );
+                });
             }
 
-            ui.separator();
+            ui.add_space(6.0);
 
             // Scrollable clip list
             let mut move_up: Option<usize> = None;
             let mut move_down: Option<usize> = None;
-            let mut play_path: Option<PathBuf> = None;
+            let mut play_clip: Option<(PathBuf, Option<VideoInfo>)> = None;
             let mut thumb_path: Option<PathBuf> = None;
             let auto_trim_on = self.config.auto_trim_enabled;
+            let badges = self.ai_clip_badges.clone();
 
             egui::ScrollArea::vertical().show(ui, |ui| {
                 if self.clips.is_empty() {
                     ui.add_space(20.0);
                     ui.label(
-                        RichText::new("No video clips found in this folder. Use 'Folders & Settings' or 'Add Clips...'.")
+                        RichText::new("No video clips found in this folder. Use 'Settings' or 'Add Clips...'.")
                             .color(TEXT_MUTED),
                     );
                 }
@@ -2132,76 +2320,88 @@ impl ClipFarmApp {
                 let count = self.clips.len();
                 for idx in 0..count {
                     let clip = &mut self.clips[idx];
-                    let row_bg = if idx % 2 == 0 {
-                        Color32::from_rgb(28, 28, 34)
-                    } else {
-                        Color32::from_rgb(33, 33, 40)
-                    };
-                    egui::Frame::new()
-                        .fill(row_bg)
-                        .inner_margin(egui::Margin::symmetric(6, 4))
-                        .corner_radius(3.0)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.checkbox(&mut clip.included, "");
+                    row_frame(idx % 2 == 1).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut clip.included, "");
+                            ui.label(
+                                RichText::new(format!("#{}", idx + 1))
+                                    .size(11.0)
+                                    .monospace()
+                                    .color(TEXT_MUTED),
+                            );
 
-                                if ui
-                                    .add_enabled(idx > 0, egui::Button::new("^").small())
-                                    .on_hover_text("Move Up")
-                                    .clicked()
-                                {
-                                    move_up = Some(idx);
-                                }
-                                if ui
-                                    .add_enabled(idx + 1 < count, egui::Button::new("v").small())
-                                    .on_hover_text("Move Down")
-                                    .clicked()
-                                {
-                                    move_down = Some(idx);
-                                }
+                            if ui
+                                .add_enabled(idx > 0, egui::Button::new("^").small())
+                                .on_hover_text("Move Up")
+                                .clicked()
+                            {
+                                move_up = Some(idx);
+                            }
+                            if ui
+                                .add_enabled(idx + 1 < count, egui::Button::new("v").small())
+                                .on_hover_text("Move Down")
+                                .clicked()
+                            {
+                                move_down = Some(idx);
+                            }
 
-                                let name_color = if clip.included {
-                                    Color32::WHITE
-                                } else {
-                                    TEXT_MUTED
+                            if let Some((badge, tip)) = badges.get(&clip.path) {
+                                let bcol = match badge.as_str() {
+                                    "#1 Hook" => COLOR_WARN,
+                                    "Finale" => COLOR_AI,
+                                    _ => COLOR_OK,
                                 };
-                                ui.label(RichText::new(&clip.name).color(name_color));
+                                pill(ui, badge, bcol).on_hover_text(tip);
+                            }
 
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui.small_button("Thumb").clicked() {
-                                            thumb_path = Some(clip.path.clone());
+                            let name_color = if clip.included { TEXT_MAIN } else { TEXT_MUTED };
+                            ui.label(RichText::new(&clip.name).strong().color(name_color));
+
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("Thumb").clicked() {
+                                        thumb_path = Some(clip.path.clone());
+                                    }
+                                    if ui
+                                        .small_button("Play")
+                                        .on_hover_text("Play this clip inside ClipFarm")
+                                        .clicked()
+                                    {
+                                        let vi = clip.duration.map(|d| VideoInfo {
+                                            duration: d,
+                                            width: clip.width.unwrap_or(1920),
+                                            height: clip.height.unwrap_or(1080),
+                                            fps: 30.0,
+                                            has_audio: true,
+                                        });
+                                        play_clip = Some((clip.path.clone(), vi));
+                                    }
+                                    ui.label(
+                                        RichText::new(human_size(clip.size))
+                                            .size(11.0)
+                                            .color(TEXT_MUTED),
+                                    );
+                                    let dur_str = match (clip.duration, clip.trim_range) {
+                                        (Some(orig), Some((s, e))) if auto_trim_on => {
+                                            format!("{} -> {}", fmt_dur(orig), fmt_dur(e - s))
                                         }
-                                        if ui.small_button("Play").clicked() {
-                                            play_path = Some(clip.path.clone());
-                                        }
-                                        ui.label(
-                                            RichText::new(human_size(clip.size))
-                                                .size(11.0)
-                                                .color(TEXT_MUTED),
-                                        );
-                                        let dur_str = match (clip.duration, clip.trim_range) {
-                                            (Some(orig), Some((s, e))) if auto_trim_on => {
-                                                format!("{} -> {}", fmt_dur(orig), fmt_dur(e - s))
-                                            }
-                                            (Some(orig), _) => fmt_dur(orig),
-                                            (None, _) => "...".to_string(),
-                                        };
-                                        ui.label(
-                                            RichText::new(dur_str)
-                                                .monospace()
-                                                .size(12.0)
-                                                .color(if auto_trim_on && clip.trim_range.is_some() {
-                                                    COLOR_OK
-                                                } else {
-                                                    Color32::LIGHT_GRAY
-                                                }),
-                                        );
-                                    },
-                                );
-                            });
+                                        (Some(orig), _) => fmt_dur(orig),
+                                        (None, _) => "...".to_string(),
+                                    };
+                                    pill(
+                                        ui,
+                                        &dur_str,
+                                        if auto_trim_on && clip.trim_range.is_some() {
+                                            COLOR_OK
+                                        } else {
+                                            COLOR_INFO
+                                        },
+                                    );
+                                },
+                            );
                         });
+                    });
                     ui.add_space(2.0);
                 }
             });
@@ -2212,12 +2412,19 @@ impl ClipFarmApp {
             if let Some(i) = move_down {
                 self.clips.swap(i, i + 1);
             }
-            if let Some(p) = play_path {
-                if let Err(e) = play_video(self.tools.ffplay.as_deref(), &p) {
-                    self.set_status(&e, true);
-                }
+            if let Some((p, vi)) = play_clip {
+                self.stitcher_player.load(
+                    p,
+                    vi.as_ref(),
+                    PreviewFraming::Original,
+                    &self.tools,
+                    self.config.music_preview_volume,
+                    self.config.music_preview_muted,
+                    true,
+                );
             }
             if let Some(p) = thumb_path {
+                self.stop_all_previews();
                 self.open_in_thumbnail_maker(p);
             }
         });
@@ -2254,6 +2461,48 @@ impl ClipFarmApp {
         let mut play_path: Option<PathBuf> = None;
         let mut make_thumb_path: Option<PathBuf> = None;
         let mut reveal_path: Option<PathBuf> = None;
+        let mut make_short_path: Option<PathBuf> = None;
+        let mut upload_yt_path: Option<PathBuf> = None;
+
+        if let Some(src_path) = self.my_videos_player.source().map(|p| p.to_path_buf()) {
+            card_frame().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    pill(ui, "LIVE PREVIEW", ACCENT);
+                    ui.label(
+                        RichText::new(
+                            src_path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("video"),
+                        )
+                        .strong()
+                        .color(TEXT_MAIN),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Close Preview").clicked() {
+                            self.my_videos_player.clear();
+                        }
+                        if ui.small_button("External Player").clicked() {
+                            let _ = play_video(self.tools.ffplay.as_deref(), &src_path);
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                let w = ui.available_width().min(600.0).max(320.0);
+                let h = (w * 9.0 / 16.0).min(280.0);
+                let pctx = ui.ctx().clone();
+                self.my_videos_player.ui(
+                    ui,
+                    &pctx,
+                    &self.tools,
+                    self.config.music_preview_volume,
+                    self.config.music_preview_muted,
+                    Vec2::new(w, h),
+                    false,
+                );
+            });
+            ui.add_space(6.0);
+        }
 
             // Saved thumbnail JPGs in the output folder
             ui.add_space(10.0);
@@ -2396,6 +2645,17 @@ impl ClipFarmApp {
                                     if ui.add(thumb_btn).clicked() {
                                         make_thumb_path = Some(v.path.clone());
                                     }
+                                    let short_btn = egui::Button::new(RichText::new("Make Short").strong());
+                                    if ui.add(short_btn).on_hover_text("Remix this video into a vertical YouTube Short").clicked() {
+                                        make_short_path = Some(v.path.clone());
+                                    }
+                                    if ui
+                                        .button("Upload to YouTube")
+                                        .on_hover_text("Send this video to YouTube Studio Upload")
+                                        .clicked()
+                                    {
+                                        upload_yt_path = Some(v.path.clone());
+                                    }
                                     if ui.button("Show in Explorer").clicked() {
                                         reveal_path = Some(v.path.clone());
                                     }
@@ -2408,15 +2668,87 @@ impl ClipFarmApp {
         });
 
         if let Some(p) = play_path {
-            if let Err(e) = play_video(self.tools.ffplay.as_deref(), &p) {
-                self.set_status(&e, true);
-            }
+            let vi = self.compiled_videos.iter().find(|v| v.path == p).and_then(|v| {
+                v.duration.map(|d| VideoInfo {
+                    duration: d,
+                    width: v.width.unwrap_or(1920),
+                    height: v.height.unwrap_or(1080),
+                    fps: 30.0,
+                    has_audio: true,
+                })
+            });
+            self.my_videos_player.load(
+                p,
+                vi.as_ref(),
+                PreviewFraming::Original,
+                &self.tools,
+                self.config.music_preview_volume,
+                self.config.music_preview_muted,
+                true,
+            );
         }
         if let Some(p) = make_thumb_path {
+            self.stop_all_previews();
             self.open_in_thumbnail_maker(p);
         }
         if let Some(p) = reveal_path {
             reveal_file_in_explorer(&p);
+        }
+        if let Some(p) = make_short_path {
+            self.stop_all_previews();
+            self.shorts.load_and_scan(p);
+            self.tab = Tab::Shorts;
+        }
+        if let Some(p) = upload_yt_path {
+            self.open_in_youtube_upload(p, false, None, None, None);
+        }
+    }
+
+    fn render_shorts_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let ai_on = self.ai_on();
+        let model = self.ai_model();
+        let actions = self.shorts.ui(
+            ui,
+            ctx,
+            &self.tools.clone(),
+            &self.config.clone(),
+            self.detected_encoder,
+            ai_on,
+            model,
+            self.config.music_preview_volume,
+            self.config.music_preview_muted,
+        );
+        for a in actions {
+            match a {
+                crate::shorts_ui::ShortsAction::Status(m, e) => self.set_status(&m, e),
+                crate::shorts_ui::ShortsAction::MakeThumbnail(p) => {
+                    self.stop_all_previews();
+                    self.open_in_thumbnail_maker(p);
+                }
+                crate::shorts_ui::ShortsAction::UploadToYouTube { path, music_credit } => {
+                    self.open_in_youtube_upload(path, true, None, None, music_credit);
+                }
+                crate::shorts_ui::ShortsAction::Saved(p) => {
+                    self.refresh_compiled();
+                    self.set_status(&format!("Short saved: {}", p.display()), false);
+                }
+            }
+        }
+    }
+
+    fn render_youtube_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let actions = self.youtube.ui(
+            ui,
+            ctx,
+            &mut self.config,
+            &self.compiled_videos,
+            &self.saved_thumbs,
+        );
+        for a in actions {
+            match a {
+                crate::youtube_ui::YouTubeAction::Status(m, e) => self.set_status(&m, e),
+                crate::youtube_ui::YouTubeAction::ConfigChanged => {}
+            }
         }
     }
 
@@ -2431,6 +2763,20 @@ impl ClipFarmApp {
                     if self.ai_on() {
                         self.render_ai_thumb_controls(ui);
                     }
+                    ui.label(RichText::new("Thumbnail Canvas").strong().color(ACCENT));
+                    ui.horizontal_wrapped(|ui| {
+                        for aspect in [ThumbAspect::Landscape16x9, ThumbAspect::Shorts9x16] {
+                            if ui
+                                .selectable_label(self.thumb_params.aspect == aspect, aspect.label())
+                                .clicked()
+                                && self.thumb_params.aspect != aspect
+                            {
+                                self.thumb_params.aspect = aspect;
+                                self.thumb_dirty = true;
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
                     ui.label(RichText::new("Thumbnail Text & Style").strong().color(ACCENT));
                     ui.add_space(4.0);
 
@@ -2562,21 +2908,39 @@ impl ClipFarmApp {
                         .as_ref()
                         .map(|f| is_ultrawide(f.width(), f.height()))
                         .unwrap_or(false);
-                    ui.label(RichText::new("16:9 Crop Pan (Ultrawide):").strong());
-                    ui.add_enabled_ui(src_is_uw, |ui| {
+                    let (pan_label, pan_enabled, pan_text) = {
+                        let src = self.thumb_src_frame.as_ref().map(|f| (f.width(), f.height()));
+                        let (cw, ch) = self.thumb_params.aspect.size();
+                        let target = cw as f64 / ch as f64;
+                        match src {
+                            Some((w, h)) if h > 0 => {
+                                let sa = w as f64 / h as f64;
+                                if sa > target + 0.02 {
+                                    ("Crop Pan (Left / Right):", true, "L <-> R")
+                                } else if sa < target - 0.02 {
+                                    ("Crop Pan (Up / Down):", true, "Up <-> Down")
+                                } else {
+                                    ("Crop Pan:", false, "L <-> R")
+                                }
+                            }
+                            _ => ("Crop Pan:", src_is_uw, "L <-> R"),
+                        }
+                    };
+                    ui.label(RichText::new(pan_label).strong());
+                    ui.add_enabled_ui(pan_enabled, |ui| {
                         if ui
                             .add(
                                 egui::Slider::new(&mut self.thumb_params.crop_pan, -1.0..=1.0)
-                                    .text("L <-> R"),
+                                    .text(pan_text),
                             )
                             .changed()
                         {
                             self.thumb_dirty = true;
                         }
                     });
-                    if !src_is_uw && self.thumb_src_frame.is_some() {
+                    if !pan_enabled && self.thumb_src_frame.is_some() {
                         ui.label(
-                            RichText::new("Source is already 16:9 or narrower (pan not needed).")
+                            RichText::new("Source already matches this canvas (pan not needed).")
                                 .size(11.0)
                                 .color(TEXT_MUTED),
                         );
@@ -2584,7 +2948,10 @@ impl ClipFarmApp {
 
                     ui.add_space(12.0);
                     let save_btn = egui::Button::new(
-                        RichText::new("SAVE THUMBNAIL (1280x720 JPG)")
+                        RichText::new(match self.thumb_params.aspect {
+                            ThumbAspect::Shorts9x16 => "SAVE THUMBNAIL (1080x1920 JPG)",
+                            ThumbAspect::Landscape16x9 => "SAVE THUMBNAIL (1280x720 JPG)",
+                        })
                             .size(14.0)
                             .strong()
                             .color(Color32::BLACK),
@@ -2702,18 +3069,58 @@ impl ClipFarmApp {
             });
             ui.separator();
 
-            // Preview area (16:9 fit)
-            let avail_w = ui.available_width().max(320.0);
-            let max_h = (ui.available_height() - 190.0).max(200.0);
-            let preview_w = avail_w.min(max_h * 16.0 / 9.0);
-            let preview_h = preview_w * 9.0 / 16.0;
+            // Mode toggle: Thumbnail Overlay vs Live Playable Video Scrubber
+            ui.horizontal(|ui| {
+                if ui
+                    .selectable_label(!self.thumb_live_mode, "Thumbnail Preview (with Text)")
+                    .clicked()
+                {
+                    self.thumb_player.stop();
+                    self.thumb_live_mode = false;
+                }
+                if ui
+                    .selectable_label(self.thumb_live_mode, "Live Video Player (Play & Pick Frame)")
+                    .on_hover_text("Play and scrub smoothly to find the exact kill/explosion frame, then click Use Frame")
+                    .clicked()
+                {
+                    self.thumb_live_mode = true;
+                }
+            });
+            ui.add_space(4.0);
 
-            if let Some(ref tex) = self.thumb_preview_tex {
+            // Preview area keeps the selected thumbnail aspect (16:9 or 9:16).
+            let avail_w = ui.available_width().max(320.0);
+            let max_h = (ui.available_height() - 210.0).max(200.0);
+            let (canvas_w, canvas_h) = self.thumb_params.aspect.size();
+            let aspect = canvas_w as f32 / canvas_h as f32;
+            let mut preview_w = avail_w;
+            let mut preview_h = preview_w / aspect;
+            if preview_h > max_h {
+                preview_h = max_h;
+                preview_w = preview_h * aspect;
+            }
+
+            if self.thumb_live_mode {
+                let pctx = ui.ctx().clone();
+                let resp = self.thumb_player.ui(
+                    ui,
+                    &pctx,
+                    &self.tools,
+                    self.config.music_preview_volume,
+                    self.config.music_preview_muted,
+                    Vec2::new(preview_w, preview_h),
+                    true,
+                );
+                if resp.use_frame_clicked {
+                    self.thumb_live_mode = false;
+                    self.request_thumb_frame(resp.position);
+                }
+            } else if let Some(ref tex) = self.thumb_preview_tex {
                 ui.image((tex.id(), Vec2::new(preview_w, preview_h)));
             } else {
                 let (rect, _) =
                     ui.allocate_exact_size(Vec2::new(preview_w, preview_h), egui::Sense::hover());
-                ui.painter().rect_filled(rect, 4.0, PANEL_DARK);
+                ui.painter().rect_filled(rect, 8.0, PANEL_DARK);
                 ui.painter().text(
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
@@ -2807,6 +3214,8 @@ impl eframe::App for ClipFarmApp {
             || self.ollama_probing
             || self.ai_thumb_busy
             || self.ai_opener_busy
+            || self.shorts.busy()
+            || self.youtube.busy()
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         }
@@ -2828,6 +3237,8 @@ impl eframe::App for ClipFarmApp {
             Tab::MyVideos => self.render_my_videos_tab(ui),
             Tab::Thumbnail => self.render_thumbnail_tab(ui),
             Tab::Music => self.render_music_tab(ui),
+            Tab::Shorts => self.render_shorts_tab(ui, ctx),
+            Tab::YouTube => self.render_youtube_tab(ui, ctx),
         });
     }
 }
@@ -2839,15 +3250,7 @@ fn rgba_to_tex(ctx: &egui::Context, name: &str, img: &RgbaImage) -> TextureHandl
 }
 
 fn apply_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = BG_DARK;
-    visuals.window_fill = BG_DARK;
-    visuals.extreme_bg_color = Color32::from_rgb(16, 16, 20);
-    visuals.selection.bg_fill = ACCENT;
-    visuals.selection.stroke = egui::Stroke::new(1.0, Color32::BLACK);
-    visuals.widgets.active.bg_fill = ACCENT;
-    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, ACCENT);
-    ctx.set_visuals(visuals);
+    crate::theme::apply_theme(ctx);
 }
 
 #[allow(dead_code)]

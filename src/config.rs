@@ -129,6 +129,44 @@ pub struct AppConfig {
     /// Optional channel / vibe hint passed into the local AI prompts (any game/channel).
     #[serde(default)]
     pub ai_vibe_hint: String,
+    /// Preview playback volume (0-100, default 45 so previews never blast your ears).
+    #[serde(default = "default_music_volume")]
+    pub music_preview_volume: u8,
+    /// Mute toggle for audio/video previews.
+    #[serde(default)]
+    pub music_preview_muted: bool,
+    /// Hide non-music / low-tier slop tracks in Music Library (default true).
+    #[serde(default = "default_true")]
+    pub music_curated_only: bool,
+    /// Optional YouTube Data API v3 OAuth 2.0 Desktop credentials & saved session.
+    #[serde(default)]
+    pub youtube_client_id: String,
+    #[serde(default)]
+    pub youtube_client_secret: String,
+    #[serde(default)]
+    pub youtube_refresh_token: String,
+    #[serde(default)]
+    pub youtube_channel_name: String,
+    #[serde(default = "default_youtube_category")]
+    pub youtube_default_category: String,
+    #[serde(default = "default_youtube_privacy")]
+    pub youtube_default_privacy: String,
+}
+
+pub fn default_youtube_category() -> String {
+    "20".to_string()
+}
+
+pub fn default_youtube_privacy() -> String {
+    "private".to_string()
+}
+
+pub fn default_music_volume() -> u8 {
+    45
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for AppConfig {
@@ -161,6 +199,15 @@ impl Default for AppConfig {
             ollama_url: crate::ollama::DEFAULT_OLLAMA_URL.to_string(),
             ollama_model: crate::ollama::DEFAULT_OLLAMA_MODEL.to_string(),
             ai_vibe_hint: String::new(),
+            music_preview_volume: default_music_volume(),
+            music_preview_muted: false,
+            music_curated_only: true,
+            youtube_client_id: String::new(),
+            youtube_client_secret: String::new(),
+            youtube_refresh_token: String::new(),
+            youtube_channel_name: String::new(),
+            youtube_default_category: default_youtube_category(),
+            youtube_default_privacy: default_youtube_privacy(),
         }
     }
 }
@@ -254,6 +301,13 @@ impl AppConfig {
                 }
                 if cfg.ollama_model.trim().is_empty() {
                     cfg.ollama_model = crate::ollama::DEFAULT_OLLAMA_MODEL.to_string();
+                }
+                cfg.music_preview_volume = cfg.music_preview_volume.min(100);
+                if cfg.youtube_default_category.trim().is_empty() {
+                    cfg.youtube_default_category = default_youtube_category();
+                }
+                if cfg.youtube_default_privacy.trim().is_empty() {
+                    cfg.youtube_default_privacy = default_youtube_privacy();
                 }
                 return cfg;
             }

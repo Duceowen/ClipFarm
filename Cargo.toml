@@ -1,8 +1,8 @@
 [package]
 name = "clipfarm"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
-description = "Standalone Windows clip stitcher, copyright-free Music Library, Thumbnail Maker and optional local Ollama AI"
+description = "Standalone Windows clip stitcher, Shorts Remix, Music Library, Thumbnail Maker, YouTube Studio upload, and optional local Ollama AI"
 license = "MIT"
 
 [[bin]]
@@ -24,3 +24,6 @@ ureq = { version = "3.6.0", default-features = false, features = ["rustls", "jso
 opt-level = 3
 lto = "thin"
 strip = true
+
+[patch.crates-io]
+egui = { path = "vendor/egui" }

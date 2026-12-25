@@ -1,6 +1,6 @@
 # ClipFarm
 
-ClipFarm is a standalone Windows app for turning gameplay clips into finished videos. It combines a clip stitcher, a copyright-free Music Library with live length filtering, a Thumbnail Maker, and optional local AI powered by [Ollama](https://ollama.com). It is a single native executable with no account, no cloud service and no API keys.
+ClipFarm is a standalone Windows app for turning gameplay clips into finished videos and Shorts. It combines a clip stitcher, Shorts Remix, a copyright-free Music Library, a Thumbnail Maker, YouTube Studio upload, and optional local AI powered by [Ollama](https://ollama.com). It is a single native executable with no account, no cloud service and no API keys.
 
 ## Downloads
 
@@ -21,8 +21,12 @@ The bundled FFmpeg builds are the official static Windows "essentials" builds fr
 - **Music beat-sync**: detects BPM and beats of background music and aligns cuts to the beat.
 - **Multi-GPU encoding**: uses NVIDIA NVENC, AMD AMF or Intel Quick Sync when available, with CPU fallback.
 - **Optional ultrawide to 16:9 crop** for ultrawide recordings.
-- **My Videos & Thumbnail Maker**: browse finished videos and design 1280x720 thumbnails with custom text, fonts, colors and outlines.
-- **Music Library**: search copyright-free music from Openverse and the Internet Archive with no API key. Searches pull a large pool of tracks, and the live filter narrows them by length instantly as you type (seconds or `m:ss`), by license, or by text.
+- **Studio Dark UI & custom icon**: dark obsidian studio theme with Solar Orange accents and a custom ClipFarm icon.
+- **Shorts Remix**: turn a video into a vertical YouTube Short of 2 minutes or less. An offline scanner finds kills, explosions, and action peaks; optional local AI can pick and order the best hooks. Choose a 9:16 center crop with horizontal pan, or a blurred background.
+- **Playable Live Video Preview**: play, pause, and scrub videos inside the app instead of relying on a still frame.
+- **My Videos & Thumbnail Maker**: browse finished videos and design thumbnails with custom text, fonts, colors and outlines. Landscape videos use 1280x720 (16:9); vertical Shorts use 1080x1920 (9:16), detected automatically.
+- **Music Library**: search copyright-free music from Openverse and the Internet Archive with no API key. Searches pull a large pool of tracks, and the live filter narrows them by length instantly as you type (seconds or `m:ss`), by license, or by text. Preview volume is adjustable, and a Curated filter hides low-quality tracks.
+- **YouTube Studio Upload**: copy the title, description (including music credit), and tags, then open YouTube Studio with the video highlighted in Explorer. Optional direct upload uses the YouTube Data API v3 with your own Google OAuth desktop client, including a custom thumbnail.
 - **Optional local AI (Ollama)**: pick the best thumbnail frame, pick an opener hook, suggest thumbnail text, titles and tags, and order clips for pacing. Everything runs locally on your machine; AI is off by default.
 
 ## Quick Start

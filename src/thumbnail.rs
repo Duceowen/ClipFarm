@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 pub const OUT_W: u32 = 1280;
 pub const OUT_H: u32 = 720;
+pub const SHORT_W: u32 = 1080;
+pub const SHORT_H: u32 = 1920;
 pub const MAX_JPG_BYTES: u64 = 2 * 1024 * 1024;
 
 pub const TEXT_COLORS: [(&str, [u8; 3]); 6] = [
@@ -137,8 +139,43 @@ pub struct ThumbParams {
     pub color_rgb: [u8; 3],
     pub outline_px: i32,
     pub auto_enhance: bool,
-    /// -1.0 = far left, 0.0 = center, +1.0 = far right (applies when source aspect > 16:9)
+    /// -1.0 = far left/top, 0.0 = center, +1.0 = far right/bottom.
+    /// Horizontal when the source is wider than the canvas, vertical when it is taller.
     pub crop_pan: f32,
+    /// Output canvas: 1280x720 landscape or 1080x1920 vertical Short.
+    pub aspect: ThumbAspect,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThumbAspect {
+    #[default]
+    Landscape16x9,
+    Shorts9x16,
+}
+
+impl ThumbAspect {
+    pub fn size(self) -> (u32, u32) {
+        match self {
+            ThumbAspect::Landscape16x9 => (OUT_W, OUT_H),
+            ThumbAspect::Shorts9x16 => (SHORT_W, SHORT_H),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ThumbAspect::Landscape16x9 => "16:9 Video (1280x720)",
+            ThumbAspect::Shorts9x16 => "9:16 Short (1080x1920)",
+        }
+    }
+
+    /// Vertical videos (Shorts) get a 9:16 canvas; everything else stays 16:9.
+    pub fn for_source(width: u32, height: u32) -> Self {
+        if height > width && width > 0 {
+            ThumbAspect::Shorts9x16
+        } else {
+            ThumbAspect::Landscape16x9
+        }
+    }
 }
 
 impl Default for ThumbParams {
@@ -154,6 +191,7 @@ impl Default for ThumbParams {
             outline_px: 8,
             auto_enhance: true,
             crop_pan: 0.0,
+            aspect: ThumbAspect::Landscape16x9,
         }
     }
 }
@@ -163,30 +201,32 @@ pub fn is_ultrawide(w: u32, h: u32) -> bool {
 }
 
 pub fn render_thumbnail(src: &RgbaImage, params: &ThumbParams) -> RgbaImage {
+    let (out_w, out_h) = params.aspect.size();
     let (sw, sh) = src.dimensions();
-    let target_aspect = OUT_W as f64 / OUT_H as f64;
+    let target_aspect = out_w as f64 / out_h as f64;
     let src_aspect = if sh > 0 { sw as f64 / sh as f64 } else { target_aspect };
+    let pan_01 = ((params.crop_pan.clamp(-1.0, 1.0)) + 1.0) * 0.5;
 
     let cropped = if src_aspect > target_aspect + 0.02 {
-        // Ultrawide: crop 16:9 horizontal window using crop_pan (-1..1)
+        // Source is wider than the canvas: crop a horizontal window, pan left/right.
         let crop_w = ((sh as f64 * target_aspect).round() as u32).min(sw).max(1);
         let max_x = sw.saturating_sub(crop_w);
-        let pan_01 = ((params.crop_pan.clamp(-1.0, 1.0)) + 1.0) * 0.5;
         let x = (max_x as f32 * pan_01).round() as u32;
         imageops::crop_imm(src, x, 0, crop_w, sh).to_image()
     } else if src_aspect < target_aspect - 0.02 {
-        // Taller than 16:9 (16:10, 4:3, etc.): center vertical crop to 16:9
+        // Source is taller than the canvas: crop a vertical window, pan up/down.
         let crop_h = ((sw as f64 / target_aspect).round() as u32).min(sh).max(1);
-        let y = sh.saturating_sub(crop_h) / 2;
+        let max_y = sh.saturating_sub(crop_h);
+        let y = (max_y as f32 * pan_01).round() as u32;
         imageops::crop_imm(src, 0, y, sw, crop_h).to_image()
     } else {
         src.clone()
     };
 
-    let mut canvas = if cropped.dimensions() == (OUT_W, OUT_H) {
+    let mut canvas = if cropped.dimensions() == (out_w, out_h) {
         cropped
     } else {
-        imageops::resize(&cropped, OUT_W, OUT_H, FilterType::Triangle)
+        imageops::resize(&cropped, out_w, out_h, FilterType::Triangle)
     };
 
     if params.auto_enhance {
@@ -198,6 +238,7 @@ pub fn render_thumbnail(src: &RgbaImage, params: &ThumbParams) -> RgbaImage {
             if let Ok(font) = FontRef::try_from_slice(&font_bytes) {
                 let top = prep_text(&params.top_text, params.all_caps);
                 let bottom = prep_text(&params.bottom_text, params.all_caps);
+                let portrait = params.aspect == ThumbAspect::Shorts9x16;
                 if !top.is_empty() {
                     draw_banner_text(
                         &mut canvas,
@@ -207,6 +248,7 @@ pub fn render_thumbnail(src: &RgbaImage, params: &ThumbParams) -> RgbaImage {
                         params.color_rgb,
                         params.outline_px.clamp(0, 14),
                         true,
+                        portrait,
                     );
                 }
                 if !bottom.is_empty() {
@@ -218,6 +260,7 @@ pub fn render_thumbnail(src: &RgbaImage, params: &ThumbParams) -> RgbaImage {
                         params.color_rgb,
                         params.outline_px.clamp(0, 14),
                         false,
+                        portrait,
                     );
                 }
             }
@@ -297,6 +340,37 @@ fn measure_line_width(font: &FontRef<'_>, text: &str, scale: PxScale) -> f32 {
     w
 }
 
+
+fn wrap_line(font: &FontRef<'_>, line: &str, px: f32, max_width: f32) -> Vec<String> {
+    let scale = PxScale::from(px);
+    if measure_line_width(font, line, scale) <= max_width {
+        return vec![line.to_string()];
+    }
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for word in line.split_whitespace() {
+        let candidate = if cur.is_empty() {
+            word.to_string()
+        } else {
+            format!("{cur} {word}")
+        };
+        if !cur.is_empty() && measure_line_width(font, &candidate, scale) > max_width {
+            out.push(cur);
+            cur = word.to_string();
+        } else {
+            cur = candidate;
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    if out.is_empty() {
+        vec![line.to_string()]
+    } else {
+        out
+    }
+}
+
 fn draw_banner_text(
     img: &mut RgbaImage,
     font: &FontRef<'_>,
@@ -305,13 +379,31 @@ fn draw_banner_text(
     color_rgb: [u8; 3],
     outline_px: i32,
     is_top: bool,
+    wrap_words: bool,
 ) {
-    let lines: Vec<&str> = text.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
+    let (canvas_w, canvas_h) = img.dimensions();
+    let margin = if wrap_words { 56.0 } else { 44.0 };
+    let max_width = (canvas_w as f32) - margin * 2.0;
+    let source_lines: Vec<String> = text
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if source_lines.is_empty() {
+        return;
+    }
+    let lines: Vec<String> = if wrap_words {
+        let mut wrapped = Vec::new();
+        for line in &source_lines {
+            wrapped.extend(wrap_line(font, line, requested_px, max_width));
+        }
+        wrapped
+    } else {
+        source_lines
+    };
     if lines.is_empty() {
         return;
     }
-
-    let max_width = (OUT_W as f32) - 88.0;
     let mut px = requested_px;
     // Auto-fit font size so widest line fits cleanly inside thumbnail margins
     for _ in 0..24 {
@@ -334,12 +426,12 @@ fn draw_banner_text(
     let start_y = if is_top {
         26.0 + scaled.ascent()
     } else {
-        (OUT_H as f32) - 28.0 - total_h + scaled.ascent()
+        (canvas_h as f32) - 28.0 - total_h + scaled.ascent()
     };
 
     for (li, line) in lines.iter().enumerate() {
         let line_w = measure_line_width(font, line, scale);
-        let x0 = ((OUT_W as f32) - line_w) * 0.5;
+        let x0 = ((canvas_w as f32) - line_w) * 0.5;
         let baseline_y = start_y + (li as f32) * (line_h + line_gap);
 
         // Build positioned glyph outlines once

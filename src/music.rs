@@ -295,6 +295,164 @@ pub fn filter_tracks(
         .collect()
 }
 
+// ---------------------------------------------------------------- quality & slop filtering
+
+const SLOP_KEYWORDS: &[&str] = &[
+    "podcast",
+    "audiobook",
+    "audio book",
+    "lecture",
+    "interview",
+    "sermon",
+    "spoken word",
+    "talk show",
+    "radio show",
+    "news broadcast",
+    "commentary",
+    "storytime",
+    "narration",
+    "voice memo",
+    "voice recording",
+    "dictation",
+    "reading of ",
+    "sound effect",
+    "sound effects",
+    "sfx",
+    "foley",
+    "field recording",
+    "white noise",
+    "brown noise",
+    "pink noise",
+    "rain sounds",
+    "test upload",
+    "mic test",
+    "audio test",
+    "tone test",
+    "sine wave",
+    "frequency test",
+    "ringtone",
+    "notification sound",
+    "beep test",
+    "chapter 1",
+    "chapter 01",
+    "episode 1",
+    "episode 01",
+    "ep. ",
+    "q&a ",
+    "webinar",
+    "panel discussion",
+    "press conference",
+    "speech by",
+];
+
+/// Returns true if a title/artist looks like spoken word, SFX, test audio, or low-tier junk.
+pub fn is_slop_title_or_artist(title: &str, artist: &str) -> bool {
+    let t = title.trim().to_ascii_lowercase();
+    let a = artist.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        return true;
+    }
+    if (t == "untitled" || t == "unknown" || t == "audio" || t == "recording") && a.is_empty() {
+        return true;
+    }
+    // Purely numeric / generic filename with no artist (e.g. "0001", "track 01")
+    if a.is_empty()
+        && (t.chars().all(|c| c.is_ascii_digit() || c == '_' || c == '-' || c == ' ')
+            || t.starts_with("rec_")
+            || t.starts_with("img_")
+            || t.starts_with("vid_"))
+    {
+        return true;
+    }
+    let combined = format!(" {t} {a} ");
+    for kw in SLOP_KEYWORDS {
+        if combined.contains(kw) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns true if a track is likely non-music slop or unusable for video backing tracks.
+pub fn is_slop_track(t: &OnlineTrack) -> bool {
+    if t.duration < 20.0 || t.duration > MAX_TRACK_SECS {
+        return true;
+    }
+    if is_slop_title_or_artist(&t.title, &t.artist) {
+        return true;
+    }
+    let extra = format!("{} {}", t.attribution, t.audio_url).to_ascii_lowercase();
+    for kw in ["podcast", "audiobook", "spoken_word", "spoken-word", "sound_effect", "field_recording"] {
+        if extra.contains(kw) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Short quality/source tier label for UI pills.
+pub fn source_tier_label(source: &str) -> &'static str {
+    let s = source.to_ascii_lowercase();
+    if s.contains("incompetech") {
+        "Studio"
+    } else if s.contains("ccmixter") {
+        "Curated"
+    } else if s.contains("openverse") {
+        "Openverse"
+    } else if s.contains("internet archive") || s.contains("archive") {
+        "Archive"
+    } else {
+        "Web"
+    }
+}
+
+/// Compute a quality/relevance score so curated studio tracks rank above random unvetted dumps.
+pub fn track_quality_score(t: &OnlineTrack) -> i32 {
+    if is_slop_track(t) {
+        return -100;
+    }
+    let mut score: i32 = 0;
+    let src = t.source.to_ascii_lowercase();
+    if src.contains("incompetech") {
+        score += 60;
+    } else if src.contains("ccmixter") {
+        score += 36;
+    } else if src.contains("openverse") {
+        score += 24;
+    } else if src.contains("internet archive") {
+        score += 20;
+    } else {
+        score += 10;
+    }
+
+    let lic = normalize_license(&t.license);
+    if matches!(lic.as_str(), "cc0" | "pdm") {
+        score += 15;
+    } else if lic == "by" {
+        score += 10;
+    }
+
+    // Ideal backing-track duration sweet spot (1–6 min)
+    if (60.0..=360.0).contains(&t.duration) {
+        score += 12;
+    } else if (30.0..=600.0).contains(&t.duration) {
+        score += 5;
+    }
+
+    // Metadata cleanliness
+    if !t.artist.trim().is_empty() {
+        score += 6;
+    }
+    let title = t.title.trim();
+    if !title.contains('_') && !title.ends_with(".mp3") && !title.ends_with(".wav") {
+        score += 5;
+    }
+    if matches!(t.filetype.to_ascii_lowercase().as_str(), "mp3" | "ogg" | "flac" | "wav") {
+        score += 3;
+    }
+    score
+}
+
 // ---------------------------------------------------------------- HTTP
 
 fn agent(timeout_secs: u64) -> ureq::Agent {
@@ -662,17 +820,18 @@ pub fn ia_list_candidates(query: &str) -> Result<IaListing, String> {
     let handles: Vec<_> = jobs
         .into_iter()
         .map(|(coll, safe_only)| {
+            let exclude = "NOT subject:(podcast OR audiobook OR speech OR lecture OR interview OR sermon OR \"spoken word\" OR \"sound effects\")";
             let q = if safe_only {
                 format!(
-                    "collection:{coll} AND ({query}) AND licenseurl:(*publicdomain* OR *licenses\\/by\\/*)"
+                    "collection:{coll} AND ({query}) AND {exclude} AND licenseurl:(*publicdomain* OR *licenses\\/by\\/*)"
                 )
             } else {
-                format!("collection:{coll} AND ({query})")
+                format!("collection:{coll} AND ({query}) AND {exclude}")
             };
             let rows = if safe_only { 150 } else { 200 };
             std::thread::spawn(move || {
                 let url = format!(
-                    "https://archive.org/advancedsearch.php?q={}&fl%5B%5D=identifier&fl%5B%5D=title&fl%5B%5D=creator&fl%5B%5D=licenseurl&rows={rows}&output=json",
+                    "https://archive.org/advancedsearch.php?q={}&fl%5B%5D=identifier&fl%5B%5D=title&fl%5B%5D=creator&fl%5B%5D=licenseurl&sort%5B%5D=downloads+desc&rows={rows}&output=json",
                     percent_encode(&q)
                 );
                 let body = http_get_string(&url, 30)?;
@@ -699,7 +858,7 @@ pub fn ia_list_candidates(query: &str) -> Result<IaListing, String> {
     for docs in safe_results.into_iter().chain(all_results.iter().cloned()) {
         let safe: Vec<String> = docs
             .into_iter()
-            .filter(|(_, _, _, lic)| license_youtube_safe(lic))
+            .filter(|(_, title, creator, lic)| license_youtube_safe(lic) && !is_slop_title_or_artist(title, creator))
             .map(|(id, _, _, _)| id)
             .filter(|id| seen_safe.insert(id.clone()))
             .collect();
@@ -708,7 +867,7 @@ pub fn ia_list_candidates(query: &str) -> Result<IaListing, String> {
     for docs in all_results {
         let other: Vec<String> = docs
             .into_iter()
-            .filter(|(_, _, _, lic)| !license_youtube_safe(lic) && license_allowed(lic, LicenseFilter::AllCc))
+            .filter(|(_, title, creator, lic)| !license_youtube_safe(lic) && license_allowed(lic, LicenseFilter::AllCc) && !is_slop_title_or_artist(title, creator))
             .map(|(id, _, _, _)| id)
             .filter(|id| seen_other.insert(id.clone()))
             .collect();
@@ -1439,6 +1598,32 @@ pub fn live_filter(
     idx
 }
 
+/// Filter and rank the loaded pool client-side with optional slop filtering & quality ranking.
+pub fn live_filter_curated(
+    pool: &[OnlineTrack],
+    license: LicenseFilter,
+    target: Option<f64>,
+    mode: LengthMode,
+    text: &str,
+    curated_only: bool,
+) -> Vec<usize> {
+    let mut idx = live_filter(pool, license, target, mode, text);
+    if curated_only {
+        idx.retain(|&i| !is_slop_track(&pool[i]));
+    }
+    // When not strictly sorting by duration proximity, rank higher-quality studio/curated tracks first
+    let sort_by_duration = target.is_some()
+        && matches!(mode, LengthMode::AtLeastClosest | LengthMode::Around);
+    if !sort_by_duration {
+        idx.sort_by(|&a, &b| {
+            track_quality_score(&pool[b])
+                .cmp(&track_quality_score(&pool[a]))
+                .then(a.cmp(&b))
+        });
+    }
+    idx
+}
+
 // ---------------------------------------------------------------- download
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1686,11 +1871,34 @@ pub fn cache_store(cache: &mut BpmCache, t: &LibraryTrack, bpm: f64, beats: Vec<
 
 // ---------------------------------------------------------------- preview player
 
-/// Plays one preview at a time with ffplay (no window). Starting a new preview or
-/// calling stop() kills the previous ffplay process so tracks never overlap.
+/// Build ffplay CLI args for audio preview with volume (0-100) and optional start offset.
+pub fn build_music_preview_args(target: &str, volume: u8, start_secs: f64) -> Vec<String> {
+    let vol = volume.min(100);
+    let mut args = vec![
+        "-nodisp".to_string(),
+        "-autoexit".to_string(),
+        "-loglevel".to_string(),
+        "error".to_string(),
+        "-volume".to_string(),
+        vol.to_string(),
+    ];
+    if start_secs > 0.25 {
+        args.push("-ss".to_string());
+        args.push(format!("{start_secs:.2}"));
+    }
+    args.push(target.to_string());
+    args
+}
+
+/// Plays one preview at a time with ffplay (no window) and live volume control.
+/// Changing volume while playing restarts ffplay seamlessly at the approximate elapsed position.
 pub struct PreviewPlayer {
     child: Option<Child>,
     current: Option<String>,
+    ffplay_path: Option<PathBuf>,
+    started_at: Option<std::time::Instant>,
+    start_offset: f64,
+    volume: u8,
 }
 
 impl PreviewPlayer {
@@ -1698,14 +1906,29 @@ impl PreviewPlayer {
         Self {
             child: None,
             current: None,
+            ffplay_path: None,
+            started_at: None,
+            start_offset: 0.0,
+            volume: 45,
         }
     }
 
     pub fn play(&mut self, ffplay: &Path, target: &str) -> Result<(), String> {
+        self.play_with_volume(ffplay, target, self.volume, 0.0)
+    }
+
+    pub fn play_with_volume(
+        &mut self,
+        ffplay: &Path,
+        target: &str,
+        volume: u8,
+        start_secs: f64,
+    ) -> Result<(), String> {
         self.stop();
+        let vol = volume.min(100);
+        let args = build_music_preview_args(target, vol, start_secs);
         let child = crate::ffmpeg::cmd_no_window(ffplay)
-            .args(["-nodisp", "-autoexit", "-loglevel", "error"])
-            .arg(target)
+            .args(&args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -1713,7 +1936,32 @@ impl PreviewPlayer {
             .map_err(|e| format!("Could not start ffplay: {e}"))?;
         self.child = Some(child);
         self.current = Some(target.to_string());
+        self.ffplay_path = Some(ffplay.to_path_buf());
+        self.started_at = Some(std::time::Instant::now());
+        self.start_offset = start_secs.max(0.0);
+        self.volume = vol;
         Ok(())
+    }
+
+    /// Update volume; if a track is currently playing, restart seamlessly at current position.
+    pub fn set_volume(&mut self, volume: u8) {
+        let vol = volume.min(100);
+        if vol == self.volume {
+            return;
+        }
+        self.volume = vol;
+        if let (Some(target), Some(ffplay)) = (self.playing(), self.ffplay_path.clone()) {
+            let elapsed = self.elapsed_secs();
+            let _ = self.play_with_volume(&ffplay, &target, vol, elapsed);
+        }
+    }
+
+    pub fn elapsed_secs(&self) -> f64 {
+        self.start_offset
+            + self
+                .started_at
+                .map(|t| t.elapsed().as_secs_f64())
+                .unwrap_or(0.0)
     }
 
     pub fn stop(&mut self) {
@@ -1722,6 +1970,8 @@ impl PreviewPlayer {
             let _ = c.wait();
         }
         self.current = None;
+        self.started_at = None;
+        self.start_offset = 0.0;
     }
 
     /// Returns the currently playing target, clearing it if playback finished on its own.
@@ -1731,6 +1981,8 @@ impl PreviewPlayer {
                 Ok(Some(_)) | Err(_) => {
                     self.child = None;
                     self.current = None;
+                    self.started_at = None;
+                    self.start_offset = 0.0;
                 }
                 Ok(None) => {}
             }

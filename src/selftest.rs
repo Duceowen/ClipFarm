@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use crate::audio::{detect_beats, detect_trim_range};
 use crate::config::AppConfig;
 use crate::ffmpeg::{detect_encoder, ffmpeg_version_line, grab_frame_png, probe_video, Tools};
@@ -505,4 +506,235 @@ pub fn run_self_test_ai() -> i32 {
         println!("=== {failures} AI SELF-TEST(S) FAILED ===");
         1
     }
+}
+
+/// Scans the first compiled video in the output folder and exports a 9:16 Short to temp.
+/// Uses no hardcoded filenames; cleans up its temp output afterwards.
+pub fn run_self_test_shorts() -> i32 {
+    #[cfg(windows)]
+    attach_parent_console();
+
+    println!("=== ClipFarm --self-test-shorts ===");
+    let mut failures = 0usize;
+    let cfg = AppConfig::load();
+    println!("[INFO] output_dir: {}", cfg.output_dir.display());
+    let tools = Tools::discover(
+        cfg.ffmpeg_path.as_deref(),
+        cfg.ffprobe_path.as_deref(),
+        cfg.ffplay_path.as_deref(),
+    );
+    let (Some(ff), Some(fp)) = (tools.ffmpeg.clone(), tools.ffprobe.clone()) else {
+        println!("[FAIL] ffmpeg/ffprobe not found");
+        return 1;
+    };
+    let ver = ffmpeg_version_line(&ff).unwrap_or_else(|| "unknown".to_string());
+    println!("[INFO] ffmpeg: {} ({ver})", ff.display());
+    let encoder = detect_encoder(&ff);
+    let encoder = EncoderKindChoice(&cfg, encoder);
+    println!("[INFO] encoder: {} ({})", encoder.name(), encoder.display_label());
+
+    let compiled = scan_compiled_videos(&cfg.output_dir);
+    let Some(first) = compiled.first() else {
+        println!("[FAIL] no compiled videos in output_dir");
+        return 1;
+    };
+    println!("[INFO] source: {} ({} compiled video(s) found)", first.name, compiled.len());
+
+    let scan = match crate::shorts::scan_video(&ff, &fp, &first.path, None) {
+        Ok(s) => s,
+        Err(e) => {
+            println!("[FAIL] scan: {e}");
+            return 1;
+        }
+    };
+    println!(
+        "[PASS] scan: {:.2}s, source {:.1}s {}x{}, audio={}, {} audio bins, {} visual samples, {} highlight(s)",
+        scan.scan_secs,
+        scan.duration,
+        scan.width,
+        scan.height,
+        scan.has_audio,
+        scan.audio_bins,
+        scan.visual_samples,
+        scan.highlights.len()
+    );
+
+    let tmp = std::env::temp_dir().join(format!("clipfarm_shorts_selftest_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+
+    for (mode, label) in [
+        (crate::shorts::FramingMode::CenterCrop, "center crop"),
+        (crate::shorts::FramingMode::BlurredBackground, "blurred background"),
+    ] {
+        let mut list = scan.highlights.clone();
+        crate::shorts::fit_to_budget(&mut list, crate::shorts::DEFAULT_MAX_SECS, crate::config::TransitionPreset::InstantCut);
+        crate::shorts::apply_order(&mut list, crate::shorts::OrderMode::HookFirst);
+        let segments: Vec<crate::shorts::ShortSegment> = list
+            .iter()
+            .filter(|h| h.included)
+            .map(|h| crate::shorts::ShortSegment { start: h.start, end: h.end })
+            .collect();
+        let planned = crate::shorts::included_total(&list, crate::config::TransitionPreset::InstantCut);
+        if segments.is_empty() || planned > crate::shorts::DEFAULT_MAX_SECS + 0.05 {
+            println!("[FAIL] {label}: {} segment(s), planned {:.1}s", segments.len(), planned);
+            failures += 1;
+            continue;
+        }
+        println!(
+            "[PASS] {label}: {} highlight(s) selected, planned {:.1}s (<= 120s)",
+            segments.len(),
+            planned
+        );
+        for h in list.iter().filter(|h| h.included) {
+            println!(
+                "       - {:.1}s..{:.1}s peak {:.1}s {} score {:.2}",
+                h.start,
+                h.end,
+                h.peak,
+                h.kind.label(),
+                h.score
+            );
+        }
+        let info = match probe_video(&fp, &first.path) {
+            Ok(i) => i,
+            Err(e) => {
+                println!("[FAIL] probe: {e}");
+                failures += 1;
+                continue;
+            }
+        };
+        let job = crate::shorts::ShortJob {
+            ffmpeg: ff.clone(),
+            source: first.path.clone(),
+            info,
+            segments,
+            output_dir: tmp.clone(),
+            framing: mode,
+            pan: 0.0,
+            transition: crate::config::TransitionPreset::InstantCut,
+            keep_game_audio: true,
+            music_path: None,
+            encoder,
+        };
+        let ctl = crate::shorts::JobControl::new();
+        let t0 = std::time::Instant::now();
+        match crate::shorts::export_short(&job, &ctl, |_p, _m| {}) {
+            Ok(out) => {
+                let secs = t0.elapsed().as_secs_f64();
+                match probe_video(&fp, &out) {
+                    Ok(o) if o.width == 1080 && o.height == 1920 && o.duration <= 120.5 => {
+                        println!(
+                            "[PASS] {label} export: {}x{}, {:.1}s, audio={}, {:.1}s encode, {}",
+                            o.width,
+                            o.height,
+                            o.duration,
+                            o.has_audio,
+                            secs,
+                            out.file_name().and_then(|s| s.to_str()).unwrap_or("short.mp4")
+                        );
+                    }
+                    Ok(o) => {
+                        println!("[FAIL] {label} export: {}x{}, {:.1}s", o.width, o.height, o.duration);
+                        failures += 1;
+                    }
+                    Err(e) => {
+                        println!("[FAIL] {label} probe output: {e}");
+                        failures += 1;
+                    }
+                }
+                let _ = std::fs::remove_file(&out);
+            }
+            Err(e) => {
+                println!("[FAIL] {label} export: {e}");
+                failures += 1;
+            }
+        }
+    }
+    // Regression: game audio OFF + background music + Quick Fade across several highlights.
+    {
+        let label = "music only + quick fade";
+        let music = std::fs::read_dir(&cfg.music_dir)
+            .ok()
+            .and_then(|rd| {
+                let mut files: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| crate::music::is_audio_file(p))
+                    .collect();
+                files.sort();
+                files.into_iter().next()
+            });
+        let mut list = scan.highlights.clone();
+        crate::shorts::fit_to_budget(&mut list, crate::shorts::DEFAULT_MAX_SECS, crate::config::TransitionPreset::QuickFade);
+        crate::shorts::apply_order(&mut list, crate::shorts::OrderMode::HookFirst);
+        let segments: Vec<crate::shorts::ShortSegment> = list
+            .iter()
+            .filter(|h| h.included)
+            .map(|h| crate::shorts::ShortSegment { start: h.start, end: h.end })
+            .collect();
+        match (music, probe_video(&fp, &first.path)) {
+            (Some(music), Ok(info)) if segments.len() >= 2 => {
+                println!(
+                    "[INFO] {label}: {} highlight(s), music track from music folder",
+                    segments.len()
+                );
+                let job = crate::shorts::ShortJob {
+                    ffmpeg: ff.clone(),
+                    source: first.path.clone(),
+                    info,
+                    segments,
+                    output_dir: tmp.clone(),
+                    framing: crate::shorts::FramingMode::CenterCrop,
+                    pan: 0.0,
+                    transition: crate::config::TransitionPreset::QuickFade,
+                    keep_game_audio: false,
+                    music_path: Some(music),
+                    encoder,
+                };
+                let ctl = crate::shorts::JobControl::new();
+                let t0 = std::time::Instant::now();
+                match crate::shorts::export_short(&job, &ctl, |_p, _m| {}) {
+                    Ok(out) => {
+                        match probe_video(&fp, &out) {
+                            Ok(o) if o.width == 1080 && o.height == 1920 && o.has_audio => println!(
+                                "[PASS] {label} export: {}x{}, {:.1}s, audio={}, {:.1}s encode",
+                                o.width, o.height, o.duration, o.has_audio, t0.elapsed().as_secs_f64()
+                            ),
+                            Ok(o) => {
+                                println!("[FAIL] {label} export: {}x{}, audio={}", o.width, o.height, o.has_audio);
+                                failures += 1;
+                            }
+                            Err(e) => {
+                                println!("[FAIL] {label} probe output: {e}");
+                                failures += 1;
+                            }
+                        }
+                        let _ = std::fs::remove_file(&out);
+                    }
+                    Err(e) => {
+                        println!("[FAIL] {label} export: {e}");
+                        failures += 1;
+                    }
+                }
+            }
+            (None, _) => println!("[INFO] {label}: skipped (no music tracks in music folder)"),
+            _ => {
+                println!("[FAIL] {label}: fewer than 2 highlights or probe failed");
+                failures += 1;
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    if failures == 0 {
+        println!("=== shorts self-test PASSED ===");
+        0
+    } else {
+        println!("=== shorts self-test FAILED ({failures}) ===");
+        1
+    }
+}
+
+#[allow(non_snake_case)]
+fn EncoderKindChoice(cfg: &AppConfig, detected: crate::ffmpeg::EncoderKind) -> crate::ffmpeg::EncoderKind {
+    crate::ffmpeg::EncoderKind::from_choice(cfg.encoder_choice, detected)
 }

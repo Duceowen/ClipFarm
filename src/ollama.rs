@@ -14,9 +14,9 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_OLLAMA_URL: &str = "http://localhost:11434";
 pub const DEFAULT_OLLAMA_MODEL: &str = "qwen2.5vl:7b";
 
-const TILE_W: u32 = 384;
-const TILE_H: u32 = 216;
-const GAP: u32 = 6;
+pub(crate) const TILE_W: u32 = 384;
+pub(crate) const TILE_H: u32 = 216;
+pub(crate) const GAP: u32 = 6;
 
 // ---------------------------------------------------------------- base64
 
@@ -297,7 +297,7 @@ fn fill_rect(img: &mut RgbaImage, x: u32, y: u32, w: u32, h: u32, c: Rgba<u8>) {
 }
 
 /// Numbered badge: orange border, near-black fill, white digits.
-fn draw_badge(img: &mut RgbaImage, x: u32, y: u32, number: usize) {
+pub(crate) fn draw_badge(img: &mut RgbaImage, x: u32, y: u32, number: usize) {
     let scale = 5u32;
     let digits: Vec<usize> = number
         .to_string()
@@ -643,7 +643,7 @@ pub fn parse_showinfo_times(log: &str) -> Vec<f64> {
 
 /// Samples candidate frames across a span: keyframes first (fast), falling back to evenly
 /// spaced full decoding when the file has too few keyframes.
-fn sample_candidates(
+pub(crate) fn sample_candidates(
     ffmpeg: &Path,
     video: &Path,
     start: f64,
@@ -1036,7 +1036,9 @@ and the frame who is on the receiving end and what happens to them.\n\
 Then give a catchy YouTube title of 50 to 75 characters in normal capitalization, in a real creator's voice, built on the \
 file name's story. Not ALL CAPS and not in the form \"Game: Filename\".\n\
 Then give 14 different YouTube tags, comma-separated, mostly 2 to 4 word search phrases people actually type. \
-Only name a specific game if it is in the file name or the channel/vibe hint; never guess a game or name a different game.\n\
+Only name a specific game if it is in the file name or the channel/vibe hint; never guess a game or name a different game.\
+Write every thumbnail line, the title, and every tag in English only: plain ASCII letters, numbers, and spaces. \
+No Chinese, Japanese, Korean, CJK, emoji, or any other non-Latin characters.\n\
 Reply with JSON only: {{\"candidates\": [\"...\", \"...\", \"...\", \"...\", \"...\"], \"title\": \"...\", \"tags\": \"tag1, tag2, ...\"}}",
         vibe_clause(vibe)
     )
@@ -1100,13 +1102,13 @@ fn filename_overlap(line_n: &str, stem_n: &str) -> f32 {
 
 fn mentions_game(line_n: &str, vibe: &str) -> bool {
     let v = norm_words(vibe);
-    let games = ["ELITE DANGEROUS", "ELITE", "STAR CITIZEN", "STAR WARS"];
+    let games = ["STAR CITIZEN", "STAR WARS"];
     games.iter().any(|g| {
         let gn = norm_words(g);
         let in_line = format!(" {line_n} ").contains(&format!(" {gn} "));
         let in_vibe = format!(" {v} ").contains(&format!(" {gn} "));
-        // "ELITE" alone is only a game mention when the vibe says Elite Dangerous.
-        in_line && (gn != "ELITE" || in_vibe)
+        let _ = in_vibe;
+        in_line
     })
 }
 
@@ -1151,7 +1153,11 @@ pub fn rank_thumb_lines(lines: &[String], filename: &str, vibe: &str) -> Vec<Str
     let stem_n = norm_words(&stem_of(filename));
     let mut scored: Vec<(f32, usize, String)> = Vec::new();
     for (i, l) in lines.iter().enumerate() {
-        let cleaned: String = l
+        let normalized = ascii_normalize(l);
+        if !normalized.chars().all(|c| c.is_ascii()) || ascii_alnum_count(&normalized) < 2 {
+            continue;
+        }
+        let cleaned: String = normalized
             .trim()
             .trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | ')' | '-' | ' '))
             .trim_matches(|c| c == '"' || c == '\'' || c == '*' || c == '\u{60}')
@@ -1201,9 +1207,38 @@ pub fn clean_thumb_lines(lines: &[String], filename: &str) -> Vec<String> {
     rank_thumb_lines(lines, filename, "")
 }
 
+
+/// Map common typographic punctuation to ASCII, then decide if the text is plain ASCII.
+fn ascii_normalize(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '\u{2018}' | '\u{2019}' | '\u{201B}' | '\u{2032}' => '\'',
+            '\u{201C}' | '\u{201D}' | '\u{201F}' | '\u{2033}' => '"',
+            '\u{2013}' | '\u{2014}' | '\u{2212}' => '-',
+            '\u{00A0}' | '\u{2007}' | '\u{202F}' => ' ',
+            '\u{2026}' => '.',
+            other => other,
+        })
+        .collect()
+}
+
+fn ascii_alnum_count(s: &str) -> usize {
+    s.chars().filter(|c| c.is_ascii_alphanumeric()).count()
+}
+
+/// True when text is plain ASCII and has at least 2 ASCII letters/digits.
+pub fn is_plain_english(s: &str) -> bool {
+    let n = ascii_normalize(s);
+    n.chars().all(|c| c.is_ascii()) && ascii_alnum_count(&n) >= 2
+}
+
 /// Title case for a title the model returned in ALL CAPS; leaves mixed-case titles alone.
 pub fn fix_title_case(title: &str) -> String {
-    let t = title.trim().trim_matches('"').trim().to_string();
+    let normalized = ascii_normalize(title);
+    if !normalized.chars().all(|c| c.is_ascii()) || ascii_alnum_count(&normalized) < 2 {
+        return String::new();
+    }
+    let t = normalized.trim().trim_matches('"').trim().to_string();
     let letters: Vec<char> = t.chars().filter(|c| c.is_alphabetic()).collect();
     if letters.len() < 8 || !letters.iter().all(|c| c.is_uppercase()) {
         return t;
@@ -1233,8 +1268,13 @@ pub fn clean_tags_ctx(tags: &str, filename: &str, vibe: &str) -> String {
     let context = format!("{} {}", stem_of(filename), vibe).to_lowercase();
     let mut out: Vec<String> = Vec::new();
     for t in tags.split([',', '\n', ';']) {
-        let t = t.trim().trim_start_matches('#').trim();
+        let normalized = ascii_normalize(t);
+        let t = normalized.trim().trim_start_matches('#').trim();
         if t.is_empty() || out.iter().any(|o| o.eq_ignore_ascii_case(t)) {
+            continue;
+        }
+        // Drop CJK / emoji / any remaining non-ASCII so tofu boxes can never appear.
+        if !t.chars().all(|c| c.is_ascii()) || ascii_alnum_count(t) < 2 {
             continue;
         }
         let tl = t.to_lowercase();
