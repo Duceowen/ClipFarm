@@ -1,5 +1,8 @@
-//! Music Library: zero-API-key copyright-free music search (Openverse + Internet Archive),
+//! Music Library: zero-API-key copyright-free music search (Incompetech, OpenGameArt, Jamendo instrumentals),
 //! downloads with sidecar metadata, local library scanning, and BPM cache.
+#[path = "music_sources.rs"]
+mod sources;
+pub use sources::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -258,6 +261,36 @@ pub struct OnlineTrack {
     pub page_url: String,
     pub attribution: String,
     pub filetype: String,
+    /// True when the source metadata says the track has no vocals.
+    pub instrumental: bool,
+    /// True when metadata says the track is AI-generated.
+    pub ai_generated: bool,
+    /// BPM when the catalog provides it (0 = unknown).
+    pub bpm: f64,
+    /// Source tags / mood words (lowercase), used for vibe filtering.
+    pub tags: String,
+}
+
+impl Default for OnlineTrack {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            title: String::new(),
+            artist: String::new(),
+            duration: 0.0,
+            license: String::new(),
+            license_version: String::new(),
+            source: String::new(),
+            audio_url: String::new(),
+            page_url: String::new(),
+            attribution: String::new(),
+            filetype: String::new(),
+            instrumental: true,
+            ai_generated: false,
+            bpm: 0.0,
+            tags: String::new(),
+        }
+    }
 }
 
 impl OnlineTrack {
@@ -395,6 +428,10 @@ pub fn source_tier_label(source: &str) -> &'static str {
     let s = source.to_ascii_lowercase();
     if s.contains("incompetech") {
         "Studio"
+    } else if s.contains("opengameart") {
+        "Game OST"
+    } else if s.contains("jamendo") {
+        "Jamendo"
     } else if s.contains("ccmixter") {
         "Curated"
     } else if s.contains("openverse") {
@@ -541,6 +578,7 @@ pub fn parse_openverse(json: &str) -> Result<(Vec<OnlineTrack>, u32), String> {
             page_url: t.foreign_landing_url.unwrap_or_default(),
             attribution: t.attribution.unwrap_or_default(),
             filetype: t.filetype.unwrap_or_default(),
+            ..Default::default()
         })
         .collect();
     Ok((tracks, parsed.page_count))
@@ -779,6 +817,7 @@ pub fn parse_ia_metadata(identifier: &str, json: &str) -> Result<Vec<OnlineTrack
             attribution: String::new(),
             // stash file name here so duplicate-stem detection works; real ext derived on download
             filetype: if ext.is_empty() { f.name.clone() } else { f.name.clone() },
+            ..Default::default()
         });
     }
     Ok(out)
@@ -1102,6 +1141,7 @@ pub fn parse_incompetech(json: &str, query: &str) -> Result<Vec<OnlineTrack>, St
             page_url: "https://incompetech.com/music/royalty-free/".to_string(),
             attribution: String::new(),
             filetype: filename,
+            ..Default::default()
         });
         let _ = p.instruments.as_deref();
     }
@@ -1179,6 +1219,7 @@ pub fn parse_ccmixter(json: &str) -> Result<Vec<OnlineTrack>, String> {
             page_url: u.file_page_url.clone().unwrap_or_default(),
             attribution: String::new(),
             filetype: "mp3".to_string(),
+            ..Default::default()
         });
     }
     Ok(out)
@@ -1350,6 +1391,11 @@ pub fn append_to_pool(pool: &mut Vec<OnlineTrack>, new_tracks: Vec<OnlineTrack>)
 /// Search Openverse, Internet Archive, Incompetech and ccMixter in parallel and load a big
 /// pool of tracks of every usable length and every CC license.
 pub fn search_music(query: &str, cancel: &Arc<AtomicBool>) -> Result<SearchOutcome, String> {
+    search_music_with(query, &SearchOptions::default(), cancel)
+}
+
+#[allow(dead_code)]
+fn legacy_search_music(query: &str, cancel: &Arc<AtomicBool>) -> Result<SearchOutcome, String> {
     let q = query.trim();
     if q.is_empty() {
         return Err("Type something to search for.".to_string());
@@ -1890,10 +1936,6 @@ pub fn build_music_preview_args(target: &str, volume: u8, start_secs: f64) -> Ve
     args
 }
 
-/// How long after starting a preview we watch for ffplay dying immediately (bad file,
-/// missing audio device, unsupported URL, ...). Failures after this are still reported
-/// when ffplay exits with a non-zero status.
-pub const PREVIEW_STARTUP_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
 
 static PREVIEW_LOG_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 

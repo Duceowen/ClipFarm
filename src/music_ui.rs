@@ -4,10 +4,10 @@ use crate::library::{fmt_dur, human_size};
 use crate::music::{
     cache_lookup, cache_store, download_track, import_local_track, license_badge,
     license_needs_credit, license_youtube_safe, load_bpm_cache, save_bpm_cache, scan_library,
-    fetch_more_ia, fmt_mss, live_filter_curated, parse_duration_input, search_music, sidecar_path,
+    fmt_mss, live_filter_curated, parse_duration_input, search_music_with, sidecar_path,
     source_tier_label, BpmCache,
-    DurationInput, IaCursor, LibraryTrack, LengthMode, LicenseFilter, MoreOutcome, OnlineTrack,
-    PreviewPlayer, SearchOutcome, VIBE_PRESETS,
+    DurationInput, LibraryTrack, LengthMode, LicenseFilter, OnlineTrack,
+    PreviewPlayer, SearchOutcome, ACTION_PRESETS, DEFAULT_PRESET, MusicSource, SearchOptions,
 };
 
 const PAGE_SIZE: usize = 50;
@@ -26,10 +26,6 @@ pub enum MusicEvent {
     SearchDone {
         query: String,
         result: Result<SearchOutcome, String>,
-    },
-    MoreDone {
-        query: String,
-        result: MoreOutcome,
     },
     DownloadProgress {
         id: String,
@@ -80,7 +76,6 @@ pub struct MusicUi {
     last_vol_apply: Option<std::time::Instant>,
     now_playing_label: String,
     last_valid_target: Option<f64>,
-    ia_cursor: IaCursor,
     fetching_more: bool,
     pub results: Vec<OnlineTrack>,
     pub visible_results: usize,
@@ -102,6 +97,12 @@ pub struct MusicUi {
     last_query: String,
     pub pick_target: Option<MusicPickTarget>,
     last_downloaded: Option<(PathBuf, String)>,
+    pub source: MusicSource,
+    /// Instrumental Only (default on).
+    pub instrumental_only: bool,
+    /// Filter AI Slop (default on).
+    pub filter_ai: bool,
+    autoloaded: bool,
 }
 
 impl MusicUi {
@@ -118,7 +119,6 @@ impl MusicUi {
             last_vol_apply: None,
             now_playing_label: String::new(),
             last_valid_target: None,
-            ia_cursor: IaCursor::default(),
             fetching_more: false,
             results: Vec::new(),
             visible_results: PAGE_SIZE,
@@ -140,6 +140,10 @@ impl MusicUi {
             last_query: String::new(),
             pick_target: None,
             last_downloaded: None,
+            source: MusicSource::CuratedAction,
+            instrumental_only: true,
+            filter_ai: true,
+            autoloaded: false,
         }
     }
 
@@ -183,7 +187,7 @@ impl MusicUi {
     }
 
     pub fn busy(&self) -> bool {
-        self.searching || self.fetching_more || self.analyzing || self.downloading.is_some() || self.preview.playing_peek()
+        self.searching || self.analyzing || self.downloading.is_some() || self.preview.playing_peek()
     }
 
     pub fn stop_preview(&mut self) {
@@ -255,8 +259,12 @@ impl MusicUi {
 
     fn start_search(&mut self, q: String) {
         let q = q.trim().to_string();
-        if q.is_empty() || self.searching {
+        if q.is_empty() {
             return;
+        }
+        if self.searching {
+            // Cancel the in-flight search; its result is ignored because last_query changes.
+            self.cancel.store(true, Ordering::Relaxed);
         }
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::new(AtomicBool::new(false));
@@ -265,25 +273,14 @@ impl MusicUi {
         self.last_query = q.clone();
         let cancel = self.cancel.clone();
         let tx = self.tx.clone();
+        let opts = SearchOptions {
+            source: self.source,
+            instrumental_only: self.instrumental_only,
+            filter_ai: self.filter_ai,
+        };
         std::thread::spawn(move || {
-            let result = search_music(&q, &cancel);
+            let result = search_music_with(&q, &opts, &cancel);
             let _ = tx.send(MusicEvent::SearchDone { query: q, result });
-        });
-    }
-
-    fn start_fetch_more(&mut self) {
-        if self.fetching_more || self.searching || self.ia_cursor.remaining() == 0 {
-            return;
-        }
-        self.fetching_more = true;
-        let cursor = self.ia_cursor.clone();
-        let existing = self.results.clone();
-        let q = self.last_query.clone();
-        let cancel = self.cancel.clone();
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let result = fetch_more_ia(&cursor, &existing, &cancel);
-            let _ = tx.send(MusicEvent::MoreDone { query: q, result });
         });
     }
 
@@ -339,7 +336,6 @@ impl MusicUi {
                                 safe,
                                 outcome.notes.join(" | ")
                             );
-                            self.ia_cursor = outcome.ia;
                             self.fetching_more = false;
                             self.results = tracks;
                             self.visible_results = PAGE_SIZE;
@@ -349,19 +345,6 @@ impl MusicUi {
                             self.search_error = Some(e);
                         }
                     }
-                }
-                MusicEvent::MoreDone { query, result } => {
-                    if query != self.last_query {
-                        continue;
-                    }
-                    self.fetching_more = false;
-                    self.ia_cursor = result.ia;
-                    self.results = result.tracks;
-                    self.filter_key = None;
-                    actions.push(MusicAction::Status(
-                        format!("Fetched {} more track(s) from the web ({} loaded)", result.added, self.results.len()),
-                        false,
-                    ));
                 }
                 MusicEvent::DownloadProgress { id, done, total } => {
                     if self.downloading.as_deref() == Some(id.as_str()) {
@@ -519,9 +502,9 @@ impl MusicUi {
         card_frame().show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Music Library").size(17.0).strong().color(TEXT_MAIN));
-                pill(ui, "Studio + CC0 + CC-BY", COLOR_OK);
+                pill(ui, "Instrumental CC0 + CC-BY", COLOR_OK);
                 ui.label(
-                    RichText::new("Zero API keys — Incompetech, ccMixter, Openverse & curated Archive")
+                    RichText::new("Zero API keys - Incompetech (Kevin MacLeod), OpenGameArt & Jamendo instrumentals. No unverified archive uploads.")
                         .size(11.5)
                         .color(TEXT_MUTED),
                 );
@@ -590,6 +573,15 @@ impl MusicUi {
         ui.add_space(6.0);
 
         let mut do_search: Option<String> = None;
+        let mut research = false;
+        if !self.autoloaded {
+            // Default view: fast, instrumental, copyright-clean action music right away.
+            self.autoloaded = true;
+            if self.results.is_empty() && !self.searching {
+                self.query = DEFAULT_PRESET.to_string();
+                do_search = Some(DEFAULT_PRESET.to_string());
+            }
+        }
         ui.horizontal(|ui| {
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut self.query)
@@ -607,14 +599,23 @@ impl MusicUi {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            for vibe in VIBE_PRESETS {
-                if ui.button(vibe).clicked() {
+            for vibe in ACTION_PRESETS {
+                let active = self.query.trim().eq_ignore_ascii_case(vibe);
+                let b = if active {
+                    egui::Button::new(RichText::new(vibe).strong().color(Color32::BLACK)).fill(ACCENT)
+                } else {
+                    egui::Button::new(vibe)
+                };
+                if ui.add(b).clicked() {
                     self.query = vibe.to_string();
                     do_search = Some(vibe.to_string());
                 }
             }
         });
         if let Some(q) = do_search {
+            self.start_search(q);
+        } else if research && !self.last_query.is_empty() {
+            let q = self.last_query.clone();
             self.start_search(q);
         }
         if let Some(e) = &self.search_error {
@@ -688,6 +689,33 @@ impl MusicUi {
                             ui.selectable_value(&mut self.license, LicenseFilter::Cc0PublicDomain, "CC0 Only (no credit needed)");
                             ui.selectable_value(&mut self.license, LicenseFilter::AllCc, "All CC (incl. NonCommercial / NoDerivs)");
                         });
+                    ui.label("Source:");
+                    let prev_source = self.source;
+                    egui::ComboBox::from_id_salt("music_source")
+                        .selected_text(self.source.label())
+                        .width(230.0)
+                        .show_ui(ui, |ui| {
+                            for src in MusicSource::ALL {
+                                ui.selectable_value(&mut self.source, src, src.label());
+                            }
+                        });
+                    if self.source != prev_source {
+                        research = true;
+                    }
+                    if ui
+                        .checkbox(&mut self.instrumental_only, "Instrumental Only")
+                        .on_hover_text("On by default. Hides songs with vocals: Jamendo tracks must carry Jamendo's own 'instrumental' tag, OpenGameArt tracks tagged vocal/lyrics/choir are hidden, and Incompetech pieces listing vocals/choir are hidden.")
+                        .changed()
+                    {
+                        research = true;
+                    }
+                    if ui
+                        .checkbox(&mut self.filter_ai, "Filter AI Slop")
+                        .on_hover_text("On by default. Hides tracks whose title, artist, tags or description say AI-generated (Suno, Udio, 'AI music', ...). Incompetech and OpenGameArt are human-made catalogs.")
+                        .changed()
+                    {
+                        research = true;
+                    }
                     ui.label("Filter:");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.filter_text)
@@ -765,9 +793,9 @@ impl MusicUi {
             .max_height((avail * 0.48).max(140.0))
             .show(ui, |ui| {
                 if self.results.is_empty() && !self.searching {
-                    ui.label(RichText::new("Pick a vibe or type a search to find copyright-free music.").color(TEXT_MUTED));
+                    ui.label(RichText::new("Pick a vibe or type a search to find fast, instrumental, copyright-clean music.").color(TEXT_MUTED));
                 } else if !self.results.is_empty() && self.filtered.is_empty() {
-                    ui.label(RichText::new("No loaded tracks match these filters. Try a shorter length, another mode, All CC, or Fetch More from Web.").color(TEXT_MUTED));
+                    ui.label(RichText::new("No loaded tracks match these filters. Try a shorter length, another mode, another source, or turning off Instrumental Only.").color(TEXT_MUTED));
                 }
                 let shown: Vec<OnlineTrack> = self
                     .filtered
@@ -798,7 +826,7 @@ impl MusicUi {
                             let tier = source_tier_label(&t.source);
                             let tier_color = match tier {
                                 "Studio" => COLOR_AI,
-                                "Curated" => COLOR_INFO,
+                                "Curated" | "Game OST" | "Jamendo" => COLOR_INFO,
                                 _ => TEXT_MUTED,
                             };
                             pill(ui, tier, tier_color);
@@ -806,6 +834,12 @@ impl MusicUi {
                             let badge_color = if license_youtube_safe(&t.license) { COLOR_OK } else { COLOR_WARN };
                             pill(ui, &badge, badge_color);
                             pill(ui, &fmt_dur(t.duration), COLOR_INFO);
+                            if t.instrumental {
+                                pill(ui, "Instrumental", COLOR_OK);
+                            }
+                            if t.bpm >= 60.0 && t.source == "Incompetech" {
+                                pill(ui, &format!("{:.0} BPM", t.bpm), COLOR_INFO);
+                            }
                             ui.label(RichText::new(&t.title).strong().color(TEXT_MAIN));
                             if !t.artist.is_empty() {
                                 ui.label(RichText::new(format!("— {}", t.artist)).color(TEXT_MUTED));
@@ -825,23 +859,6 @@ impl MusicUi {
                     .clicked()
                 {
                     self.visible_results += PAGE_SIZE;
-                }
-            }
-            let remaining = self.ia_cursor.remaining();
-            if !self.last_query.is_empty() && !self.results.is_empty() && remaining > 0 {
-                if ui
-                    .add_enabled(
-                        !self.fetching_more && !self.searching,
-                        egui::Button::new(if self.fetching_more {
-                            "Fetching more...".to_string()
-                        } else {
-                            format!("Fetch More from Web ({remaining} more Internet Archive items)")
-                        }),
-                    )
-                    .on_hover_text("Load more matching Internet Archive albums into the list")
-                    .clicked()
-                {
-                    self.start_fetch_more();
                 }
             }
         });

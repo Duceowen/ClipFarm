@@ -242,6 +242,7 @@ mod tests {
             page_url: String::new(),
             attribution: String::new(),
             filetype: "mp3".to_string(),
+            ..Default::default()
         };
         let ia = vec![
             mk("Iron Storm", "Band A", "Internet Archive", "ia1.mp3", 220.0, "by"),
@@ -900,6 +901,7 @@ other pts_time:99
             page_url: String::new(),
             attribution: String::new(),
             filetype: "mp3".to_string(),
+            ..Default::default()
         };
         // Pool order = relevance order.
         let pool = vec![
@@ -963,6 +965,7 @@ other pts_time:99
             page_url: String::new(),
             attribution: String::new(),
             filetype: "mp3".to_string(),
+            ..Default::default()
         };
         let ia = vec![
             mk("NC One", "n1", 200.0, "by-nc"),
@@ -1384,6 +1387,7 @@ mod mega_cook_tests {
             page_url: "https://example.com/track".to_string(),
             attribution: String::new(),
             filetype: "mp3".to_string(),
+            ..Default::default()
         }
     }
 
@@ -2249,3 +2253,226 @@ mod v041_preview_tests {
         let _ = std::fs::remove_file(&tone);
     }
 }
+
+
+#[cfg(test)]
+mod clean_music_sources_tests {
+    use crate::music::*;
+
+    fn mk(title: &str, source: &str, license: &str, instrumental: bool, ai: bool) -> OnlineTrack {
+        OnlineTrack {
+            id: format!("{source}:{title}"),
+            title: title.to_string(),
+            artist: "Artist".to_string(),
+            duration: 150.0,
+            license: license.to_string(),
+            license_version: "4.0".to_string(),
+            source: source.to_string(),
+            audio_url: format!("https://example.com/{}.mp3", title.replace(' ', "_")),
+            filetype: "mp3".to_string(),
+            instrumental,
+            ai_generated: ai,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn defaults_are_instrumental_and_ai_filtered_curated_action() {
+        let o = SearchOptions::default();
+        assert_eq!(o.source, MusicSource::CuratedAction);
+        assert!(o.instrumental_only);
+        assert!(o.filter_ai);
+        assert_eq!(DEFAULT_PRESET, "Action / Kill Clips");
+        assert_eq!(ACTION_PRESETS.len(), 6);
+        assert!(ACTION_PRESETS.contains(&"Metal / Hard Rock"));
+        assert!(ACTION_PRESETS.contains(&"Synthwave"));
+        assert!(ACTION_PRESETS.contains(&"Fast Electronic"));
+        assert!(ACTION_PRESETS.contains(&"Epic / Boss"));
+        assert!(ACTION_PRESETS.contains(&"Phonk / Bass"));
+        for s in MusicSource::ALL {
+            let l = s.label().to_ascii_lowercase();
+            assert!(!l.contains("archive"), "{l}");
+            assert!(!l.contains("public domain"), "{l}");
+        }
+    }
+
+    #[test]
+    fn preset_queries_target_action_vibes() {
+        let a = preset_plan("Action / Kill Clips");
+        assert!(a.oga_terms.iter().any(|t| t == "action"));
+        assert!(a.jamendo_terms.iter().any(|t| t == "action"));
+        assert!(a.inc_collections.iter().any(|c| c == "33"), "Incompetech Action collection");
+        assert!(a.prefer_fast);
+        let m = preset_plan("Metal / Hard Rock");
+        assert!(m.oga_terms.iter().any(|t| t == "metal"));
+        assert!(m.inc_collections.iter().any(|c| c == "26"), "Incompetech Rock Harder");
+        let s = preset_plan("Synthwave");
+        assert!(s.oga_terms.iter().any(|t| t == "synthwave"));
+        let p = preset_plan("Phonk / Bass");
+        assert!(p.oga_terms.iter().any(|t| t == "phonk"));
+        let e = preset_plan("Epic / Boss");
+        assert!(e.oga_terms.iter().any(|t| t == "boss"));
+        let f = preset_plan("Fast Electronic");
+        assert!(f.oga_terms.iter().any(|t| t == "electronic"));
+        // Free text passes through.
+        let c = preset_plan("Chase Scene");
+        assert_eq!(c.oga_terms, vec!["Chase Scene".to_string()]);
+        assert!(c.inc_words.contains(&"chase".to_string()));
+    }
+
+    #[test]
+    fn clean_filters_drop_vocals_ai_and_uncurated_archive_uploads() {
+        let pool = vec![
+            mk("Metalmania", "Incompetech", "by", true, false),
+            mk("Boss Battle #6 Metal", "OpenGameArt", "cc0", true, false),
+            mk("So Metal It Hurts", "Jamendo", "by", true, false),
+            mk("Sung Metal", "Jamendo", "by", false, false),
+            mk("AI Vocal Gibberish", "Jamendo", "by", false, true),
+            mk("AI Instrumental", "OpenGameArt", "cc0", true, true),
+            // Uncurated Internet Archive uploads mislabeled public domain (Death, Amon Amarth, ...)
+            mk("The Sound of Perseverance", "Internet Archive", "cc0", true, false),
+            mk("Jomsviking", "Internet Archive", "cc0", true, false),
+            mk("Metal hit with metal bar resonance", "Openverse", "by", true, false),
+            mk("Finish Line", "ccMixter", "by", true, false),
+        ];
+        let kept = apply_clean_filters(pool.clone(), &SearchOptions::default());
+        let titles: Vec<&str> = kept.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, vec!["Metalmania", "Boss Battle #6 Metal", "So Metal It Hurts"]);
+        assert!(kept.iter().all(|t| is_clean_source(&t.source)));
+        assert!(!kept.iter().any(|t| t.audio_url.contains("archive.org")));
+
+        // Turning Instrumental Only off still never brings back archive uploads or AI tracks.
+        let o = SearchOptions { instrumental_only: false, ..Default::default() };
+        let kept = apply_clean_filters(pool.clone(), &o);
+        assert!(kept.iter().any(|t| t.title == "Sung Metal"));
+        assert!(!kept.iter().any(|t| t.source == "Internet Archive" || t.ai_generated));
+
+        // Turning AI filter off still keeps vocals hidden and archive uploads out.
+        let o = SearchOptions { filter_ai: false, ..Default::default() };
+        let kept = apply_clean_filters(pool, &o);
+        assert!(kept.iter().any(|t| t.title == "AI Instrumental"));
+        assert!(!kept.iter().any(|t| !t.instrumental || t.source == "Internet Archive"));
+    }
+
+    #[test]
+    fn jamendo_via_openverse_uses_jamendo_instrumental_tags() {
+        let json = r#"{"results":[
+          {"id":"a","title":"So Metal It Hurts","creator":"Daniel Bautista","duration":281000,"license":"by","license_version":"3.0","url":"https://prod-1.storage.jamendo.com/?trackid=1374950&format=mp32","foreign_landing_url":"https://www.jamendo.com/track/1374950","source":"jamendo","tags":[{"name":"guitar"},{"name":"instrumental"},{"name":"speed_veryhigh"}]},
+          {"id":"b","title":"Metal Child","creator":"Avenger Kills","duration":275000,"license":"by","url":"https://prod-1.storage.jamendo.com/?trackid=1813076&format=mp32","source":"jamendo","tags":[{"name":"male"},{"name":"vocal"}]},
+          {"id":"c","title":"Untagged Song","creator":"X","duration":200000,"license":"by","url":"https://prod-1.storage.jamendo.com/?trackid=1&format=mp32","source":"jamendo","tags":[{"name":"speed_high"}]},
+          {"id":"d","title":"Metal hit with metal bar resonance","creator":"jorickhoofd","duration":936,"license":"by","url":"https://cdn.freesound.org/previews/160/160045_2888453-hq.mp3","source":"freesound","tags":[{"name":"instrumental"}]},
+          {"id":"e","title":"Neon Drive (made with Suno)","creator":"Someone","duration":180000,"license":"by","url":"https://prod-1.storage.jamendo.com/?trackid=2200000&format=mp32","source":"jamendo","tags":[{"name":"instrumental"}]}
+        ]}"#;
+        let t = parse_openverse_jamendo(json).unwrap();
+        assert_eq!(t.len(), 4, "Freesound results are dropped");
+        assert!(t.iter().all(|x| x.source == "Jamendo"));
+        assert!(t[0].instrumental && !t[0].ai_generated);
+        assert_eq!(t[0].duration, 281.0);
+        assert!(!t[1].instrumental, "vocal-tagged track");
+        assert!(!t[2].instrumental, "no instrumental tag => not treated as instrumental");
+        assert!(t[3].ai_generated, "Suno mention");
+        let kept = apply_clean_filters(t, &SearchOptions::default());
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].title, "So Metal It Hurts");
+        let url = jamendo_search_url("action", 1);
+        assert!(url.contains("source=jamendo"));
+        assert!(url.contains("category=music"));
+    }
+
+    #[test]
+    fn opengameart_search_and_detail_parsing() {
+        let search = r#"<div class="views-row views-row-1 views-row-odd art-previews-inline">
+<div class="field field-name-title"><span class="art-preview-title"><a href="/content/boss-battle-6-metal">Boss Battle #6 Metal</a></span></div>
+<div class='play-button' data-ogg-url='https://opengameart.org/sites/default/files/audio_preview/Boss%20Battle%206%20Metal%20V1%20Preview_0.mp3.ogg' data-mp3-url='https://opengameart.org/sites/default/files/Boss%20Battle%206%20Metal%20V1%20Preview_0.mp3'></div></div>
+<div class="views-row views-row-2 views-row-even art-previews-inline">
+<div class="field field-name-title"><span class="art-preview-title"><a href="/content/fight-them-until-we-cant">Fight Them Until We Can&#039;t</a></span></div>
+<div class='play-button' data-mp3-url='https://opengameart.org/sites/default/files/Zander%20Noriega%20-%20Fight%20Them%20Until%20We%20Cant.mp3'></div></div>"#;
+        let hits = parse_oga_search(search);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].title, "Boss Battle #6 Metal");
+        assert_eq!(hits[0].path, "/content/boss-battle-6-metal");
+        assert!(hits[0].preview_url.ends_with("Preview_0.mp3"));
+        assert_eq!(hits[1].title, "Fight Them Until We Can't");
+
+        let page = r#"<div class="field field-name-author-submitter field-type-ds field-label-above"><div class="field-label">Author:&nbsp;</div><div class="field-items"><div class="field-item even"><span class='username'><a href="/users/nene">nene</a></span></div></div></div><div class="field field-name-post-date field-type-ds field-label-hidden"><div class="field-items"><div class="field-item even">Friday, June 21, 2019 - 02:16</div></div></div><div class="field field-name-field-art-type"><div class="field-label">Art Type:&nbsp;</div></div><div class="field field-name-field-art-tags field-type-taxonomy-term-reference field-label-above"><div class="field-label">Tags:&nbsp;</div><div class="field-items"><div class="field-item even"><a href="/x">boss battle</a></div><div class="field-item"><a href="/y">metal</a></div></div></div><div class="field field-name-field-art-licenses field-type-taxonomy-term-reference field-label-above"><div class="field-label">License(s):&nbsp;</div><div class="field-items"><div class="field-item even"><a href="/l">CC0</a></div></div></div><div class="field field-name-field-art-files field-type-file field-label-above"><div class="field-label">File(s):&nbsp;</div><div class="field-items"><div class="field-item even"><span class="file"><a href="https://opengameart.org/sites/default/files/Boss%20Battle%206%20Metal%20V1.wav">Boss Battle 6 Metal V1.wav</a></span></div></div></div>"#;
+        let d = parse_oga_detail(page);
+        assert_eq!(d.author, "nene");
+        assert_eq!(d.year, Some(2019));
+        assert_eq!(d.licenses, "CC0");
+        assert!(d.tags.contains("metal"));
+        assert_eq!(d.files, vec!["https://opengameart.org/sites/default/files/Boss%20Battle%206%20Metal%20V1.wav".to_string()]);
+
+        assert_eq!(oga_safe_license("CC0"), Some(("cc0".into(), "1.0".into())));
+        assert_eq!(oga_safe_license("CC-BY 3.0"), Some(("by".into(), "3.0".into())));
+        assert_eq!(oga_safe_license("OGA-BY 4.0 CC-BY 4.0"), Some(("by".into(), "4.0".into())));
+        assert_eq!(oga_safe_license("CC-BY-SA 3.0"), None);
+        assert_eq!(oga_safe_license("GPL 3.0"), None);
+        assert_eq!(oga_safe_license("CC-BY-SA 3.0 CC0"), Some(("cc0".into(), "1.0".into())));
+
+        let files = vec![
+            "https://opengameart.org/sites/default/files/big%20boss%202%20drums%20only.ogg".to_string(),
+            "https://opengameart.org/sites/default/files/big%20boss%202.ogg".to_string(),
+            "https://opengameart.org/sites/default/files/big_boss_2_0.wav".to_string(),
+        ];
+        assert_eq!(oga_pick_file(&files, "").unwrap(), files[1]);
+        let url = oga_search_url("metal", 0);
+        assert!(url.contains("field_art_licenses_tid%5B%5D=4"), "CC0");
+        assert!(url.contains("field_art_licenses_tid%5B%5D=17981"), "CC-BY 4.0");
+        assert!(url.contains("field_art_type_tid%5B%5D=12"), "Music only");
+    }
+
+    #[test]
+    fn incompetech_plan_ranks_fast_action_and_flags_vocals() {
+        let json = r#"[
+          {"title":"Metalmania","filename":"Metalmania.mp3","length":"00:03:10","instruments":"Electric Guitar, Drum Kit","genre":"19","bpm":"150","description":"Heavy","feel":"Aggressive, Driving","collection":"26"},
+          {"title":"Slow Ambient","filename":"Slow.mp3","length":"00:03:00","instruments":"Synth","genre":"7","bpm":"60","description":"","feel":"Relaxed","collection":"35"},
+          {"title":"Choir Epic","filename":"Choir.mp3","length":"00:02:00","instruments":"Choir, Percussion","genre":"22","bpm":"130","description":"Action","feel":"Action, Epic","collection":"33"},
+          {"title":"Chase","filename":"Chase.mp3","length":"00:02:13","instruments":"Strings","genre":"22","bpm":"148","description":"","feel":"Action, Driving","collection":"33"}
+        ]"#;
+        let t = parse_incompetech_plan(json, &preset_plan("Action / Kill Clips")).unwrap();
+        let titles: Vec<&str> = t.iter().map(|x| x.title.as_str()).collect();
+        assert!(!titles.contains(&"Slow Ambient"), "{titles:?}");
+        assert!(titles.contains(&"Metalmania") && titles.contains(&"Chase"));
+        assert!(t.iter().all(|x| x.source == "Incompetech" && x.license == "by"));
+        let choir = t.iter().find(|x| x.title == "Choir Epic").unwrap();
+        assert!(!choir.instrumental);
+        let mm = t.iter().find(|x| x.title == "Metalmania").unwrap();
+        assert!(mm.instrumental);
+        assert_eq!(mm.bpm, 150.0);
+        assert!(mm.audio_url.starts_with("https://incompetech.com/music/royalty-free/mp3-royaltyfree/"));
+    }
+
+    #[test]
+    fn ai_and_vocal_and_calm_detection() {
+        assert!(mentions_ai("Neon Drive (made with Suno)"));
+        assert!(mentions_ai("Track [AI]"));
+        assert!(mentions_ai("Song generated by AI"));
+        assert!(!mentions_ai("Rain Dance"));
+        assert!(!mentions_ai("Airwolf Theme"));
+        assert!(mentions_vocals("female vocal pop"));
+        assert!(mentions_vocals("Song feat. Someone"));
+        assert!(!mentions_vocals("boss battle metal guitars drums"));
+        let mut calm = mk("Tragic ambient main menu", "OpenGameArt", "cc0", true, false);
+        calm.tags = "action battle".into();
+        assert!(is_calm_track(&calm), "calm title wins over tags");
+        let battle = mk("Boss Battle Theme", "OpenGameArt", "cc0", true, false);
+        assert!(!is_calm_track(&battle));
+        assert!(is_pack_title("42 \"Monster RPG 2\" music tracks"));
+        assert!(is_pack_title("Free Music Pack"));
+        assert!(!is_pack_title("Boss Battle #2 [Symphonic Metal]"));
+        assert_eq!(decode_entities("A &amp; B &#039;C&#039; &#x21;"), "A & B 'C' !");
+    }
+
+    #[test]
+    fn search_never_queries_internet_archive() {
+        let src = include_str!("music_sources.rs");
+        assert!(!src.contains("archive.org"), "clean sources must not call the Internet Archive");
+        assert!(!src.contains("ccmixter"));
+        // The public search entry point routes to the clean sources.
+        let music = include_str!("music.rs");
+        let i = music.find("pub fn search_music(").unwrap();
+        let body = &music[i..i + 400];
+        assert!(body.contains("search_music_with(query, &SearchOptions::default(), cancel)"));
+    }
+}
+
