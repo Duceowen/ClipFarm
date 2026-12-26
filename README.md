@@ -19,6 +19,8 @@ The bundled FFmpeg builds are the official static Windows "essentials" builds fr
 - **Streamlined Video -> Thumbnail -> YouTube Pipeline**: freshly exported videos and saved thumbnails auto-sync across Thumbnail Maker and YouTube Upload with one-click next-step buttons, plus seamless Music Library <-> Stitcher & Shorts Remix integration.
 - **Auto-order** clips and **auto-trim dead areas** (silent or inactive stretches) automatically.
 - **Crossfade (xfade) transitions** between clips and an optional black-screen outro.
+- **One-Click Archive (`_used`) Loader**: switch between Active Clips and Archive (`_used`) right in Clip Stitcher to recursively load all previously used clips (including nested session subfolders) in one click while keeping archived originals untouched.
+- **Beat-Synced Kill Montage**: automatically locates the peak kill/explosion moment in each clip and hard-cuts directly on your music track's BPM beat grid (4, 8, or 16 beats per kill).
 - **Music beat-sync**: detects BPM and beats of background music and aligns cuts to the beat.
 - **Multi-GPU encoding**: uses NVIDIA NVENC, AMD AMF or Intel Quick Sync when available, with CPU fallback.
 - **Optional ultrawide to 16:9 crop** for ultrawide recordings.

@@ -160,6 +160,12 @@ pub struct AppConfig {
     /// Max duration in seconds for the companion 9:16 Short (default 120s).
     #[serde(default = "default_companion_short_max_secs")]
     pub companion_short_max_secs: u32,
+    /// When enabled in Clip Stitcher, extract peak kill moments and hard-cut on the music beat.
+    #[serde(default)]
+    pub kill_montage_enabled: bool,
+    /// Number of music beats per kill segment in Beat-Synced Kill Montage mode (4, 8, or 16).
+    #[serde(default = "default_kill_montage_beats")]
+    pub kill_montage_beats: u32,
 }
 
 pub fn default_youtube_category() -> String {
@@ -172,6 +178,10 @@ pub fn default_youtube_privacy() -> String {
 
 pub fn default_companion_short_max_secs() -> u32 {
     120
+}
+
+pub fn default_kill_montage_beats() -> u32 {
+    8
 }
 
 pub fn default_music_volume() -> u8 {
@@ -224,6 +234,8 @@ impl Default for AppConfig {
             youtube_game: String::new(),
             render_companion_short: false,
             companion_short_max_secs: default_companion_short_max_secs(),
+            kill_montage_enabled: false,
+            kill_montage_beats: default_kill_montage_beats(),
         }
     }
 }

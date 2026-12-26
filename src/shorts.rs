@@ -142,7 +142,7 @@ pub fn rms_bins(samples: &[f32], sample_rate: u32, bin_secs: f64) -> Vec<f32> {
 
 /// Normalizes a curve against its own baseline: 0 at/below the median, 1 at the loud/bright top.
 /// Adds a little weight to sudden rises (onsets), which mark impacts and explosions.
-fn burst_scores(curve: &[f32]) -> Vec<f32> {
+pub fn burst_scores(curve: &[f32]) -> Vec<f32> {
     if curve.is_empty() {
         return Vec::new();
     }

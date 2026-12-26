@@ -5,14 +5,17 @@ use crate::ffmpeg::{
     open_with_default, reveal_file_in_explorer, EncoderKind, Tools, VideoInfo,
 };
 use crate::library::{
-    apply_auto_order, fmt_dur, fmt_mtime, fmt_total_dur, fmt_ts, human_size, list_subfolders_ex,
-    scan_clips_ex, scan_compiled_videos, scan_saved_thumbnails, AutoOrderPreset, ClipEntry,
-    CompiledVideoEntry, SavedThumbEntry,
-    ALL_CLIPS_LABEL, TOP_LEVEL_LABEL,
+    apply_auto_order, count_archive_clips, fmt_dur, fmt_mtime, fmt_total_dur, fmt_ts, human_size,
+    list_archive_subfolders, list_subfolders_ex, scan_archive_clips, scan_clips_ex,
+    scan_compiled_videos, scan_saved_thumbnails, AutoOrderPreset, ClipEntry, CompiledVideoEntry,
+    SavedThumbEntry, ALL_ARCHIVE_LABEL, ALL_CLIPS_LABEL, ARCHIVE_TOP_LEVEL_LABEL, TOP_LEVEL_LABEL,
 };
 use crate::music::PreviewPlayer;
 use crate::music_ui::MusicPickTarget;
-use crate::stitch::{run_stitch, ClipSegment, CompanionShortAiConfig, StitchJob};
+use crate::stitch::{
+    compute_beat_window_secs, effective_move_to_archive, run_stitch, ClipSegment,
+    CompanionShortAiConfig, KillMontageConfig, StitchJob,
+};
 use crate::thumbnail::{
     decode_png_rgba, discover_fonts, is_ultrawide, render_thumbnail, save_thumbnail_jpg,
     save_thumbnail_jpg_to,
@@ -102,6 +105,12 @@ enum BgEvent {
     AiOrder(Result<crate::ollama::OrderOutcome, String>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipSourceMode {
+    Active,
+    Archive,
+}
+
 pub struct ClipFarmApp {
     config: AppConfig,
     tools: Tools,
@@ -114,8 +123,12 @@ pub struct ClipFarmApp {
     rx: Receiver<BgEvent>,
 
     // Tab 1: Stitcher
+    clip_source: ClipSourceMode,
     subfolders: Vec<String>,
     selected_folder: String,
+    archive_subfolders: Vec<String>,
+    selected_archive_folder: String,
+    archive_clip_count: usize,
     clips: Vec<ClipEntry>,
     probing_paths: HashSet<PathBuf>,
     music_path: Option<PathBuf>,
@@ -219,8 +232,12 @@ impl ClipFarmApp {
             show_settings: false,
             tx,
             rx,
+            clip_source: ClipSourceMode::Active,
             subfolders: Vec::new(),
             selected_folder: ALL_CLIPS_LABEL.to_string(),
+            archive_subfolders: Vec::new(),
+            selected_archive_folder: ALL_ARCHIVE_LABEL.to_string(),
+            archive_clip_count: 0,
             clips: Vec::new(),
             probing_paths: HashSet::new(),
             music_path: None,
@@ -505,19 +522,38 @@ impl ClipFarmApp {
             &self.config.archive_dir,
             Some(&self.config.music_dir),
         );
-        if self.selected_folder != ALL_CLIPS_LABEL
-            && self.selected_folder != TOP_LEVEL_LABEL
-            && !self.subfolders.contains(&self.selected_folder)
-        {
-            self.selected_folder = ALL_CLIPS_LABEL.to_string();
+        self.archive_subfolders = list_archive_subfolders(&self.config.archive_dir);
+        self.archive_clip_count = count_archive_clips(&self.config.archive_dir);
+
+        match self.clip_source {
+            ClipSourceMode::Active => {
+                if self.selected_folder != ALL_CLIPS_LABEL
+                    && self.selected_folder != TOP_LEVEL_LABEL
+                    && !self.subfolders.contains(&self.selected_folder)
+                {
+                    self.selected_folder = ALL_CLIPS_LABEL.to_string();
+                }
+                self.clips = scan_clips_ex(
+                    &self.config.clips_dir,
+                    &self.config.output_dir,
+                    &self.config.archive_dir,
+                    Some(&self.config.music_dir),
+                    &self.selected_folder,
+                );
+            }
+            ClipSourceMode::Archive => {
+                if self.selected_archive_folder != ALL_ARCHIVE_LABEL
+                    && self.selected_archive_folder != ARCHIVE_TOP_LEVEL_LABEL
+                    && !self.archive_subfolders.contains(&self.selected_archive_folder)
+                {
+                    self.selected_archive_folder = ALL_ARCHIVE_LABEL.to_string();
+                }
+                self.clips = scan_archive_clips(
+                    &self.config.archive_dir,
+                    &self.selected_archive_folder,
+                );
+            }
         }
-        self.clips = scan_clips_ex(
-            &self.config.clips_dir,
-            &self.config.output_dir,
-            &self.config.archive_dir,
-            Some(&self.config.music_dir),
-            &self.selected_folder,
-        );
         self.probing_paths.clear();
         self.spawn_clip_probes();
     }
@@ -829,13 +865,32 @@ impl ClipFarmApp {
             .collect();
 
         let encoder = EncoderKind::from_choice(self.config.encoder_choice, self.detected_encoder);
-        let label = if self.selected_folder == ALL_CLIPS_LABEL {
+        let in_archive = self.clip_source == ClipSourceMode::Archive;
+        let base_label = if in_archive {
+            if self.selected_archive_folder == ALL_ARCHIVE_LABEL {
+                "archive_clips".to_string()
+            } else if self.selected_archive_folder == ARCHIVE_TOP_LEVEL_LABEL {
+                "archive".to_string()
+            } else {
+                self.selected_archive_folder.replace('/', "_")
+            }
+        } else if self.selected_folder == ALL_CLIPS_LABEL {
             "all_clips".to_string()
         } else if self.selected_folder == TOP_LEVEL_LABEL {
             "clips".to_string()
         } else {
             self.selected_folder.clone()
         };
+        let label = if self.config.kill_montage_enabled {
+            format!("{base_label}_montage")
+        } else {
+            base_label
+        };
+
+        let kill_montage = self.config.kill_montage_enabled.then(|| KillMontageConfig {
+            beats_per_cut: self.config.kill_montage_beats,
+            known_bpm: self.music_analysis.as_ref().map(|a| a.bpm),
+        });
 
         let job = StitchJob {
             ffmpeg: ff,
@@ -852,7 +907,7 @@ impl ClipFarmApp {
             outro_secs: self.config.outro_secs,
             mute_game_audio: self.config.mute_game_audio,
             music_path: self.music_path.clone(),
-            move_to_archive: self.config.move_to_archive,
+            move_to_archive: effective_move_to_archive(in_archive, self.config.move_to_archive),
             output_label: label,
             render_companion_short: self.config.render_companion_short,
             companion_short_max_secs: self.config.companion_short_max_secs,
@@ -862,6 +917,7 @@ impl ClipFarmApp {
                 game: self.config.youtube_game.clone(),
                 vibe: self.config.ai_vibe_hint.clone(),
             }),
+            kill_montage,
         };
 
         self.stitching = true;
@@ -1996,6 +2052,72 @@ impl ClipFarmApp {
                         } else {
                             ui.label(RichText::new("No background music selected.").color(TEXT_MUTED));
                         }
+
+                        ui.separator();
+                        if ui
+                            .checkbox(
+                                &mut self.config.kill_montage_enabled,
+                                RichText::new("Beat-Synced Kill Montage").strong(),
+                            )
+                            .on_hover_text("Extracts the peak kill/explosion moment from each included clip and hard-cuts directly on your music track's BPM beat grid")
+                            .changed()
+                        {
+                            self.config.save();
+                        }
+                        if self.config.kill_montage_enabled {
+                            ui.label(RichText::new("Beats per Kill:").size(11.5).color(TEXT_MUTED));
+                            ui.horizontal_wrapped(|ui| {
+                                for (beats, label) in [
+                                    (4u32, "4 beats (fast)"),
+                                    (8u32, "8 beats (punchy)"),
+                                    (16u32, "16 beats (cinematic)"),
+                                ] {
+                                    let sel = self.config.kill_montage_beats == beats;
+                                    if ui.selectable_label(sel, label).clicked() {
+                                        self.config.kill_montage_beats = beats;
+                                        self.config.save();
+                                    }
+                                }
+                            });
+                            let n_inc = self.clips.iter().filter(|c| c.included).count();
+                            let bpm = self.music_analysis.as_ref().map(|a| a.bpm);
+                            let win = compute_beat_window_secs(bpm, self.config.kill_montage_beats);
+                            let est_total = win * (n_inc as f64);
+                            if let Some(b) = bpm {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{:.0} BPM · {} beats = {:.2}s per kill · ~{} total",
+                                        b,
+                                        self.config.kill_montage_beats,
+                                        win,
+                                        fmt_total_dur(est_total)
+                                    ))
+                                    .size(11.5)
+                                    .color(COLOR_OK),
+                                );
+                            } else if self.music_path.is_some() && self.music_analyzing {
+                                ui.label(
+                                    RichText::new("Detecting BPM... (auto-syncs on export)")
+                                        .size(11.5)
+                                        .color(TEXT_MUTED),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Fallback: {:.2}s per kill · ~{} total (pick music for exact BPM sync)",
+                                        win,
+                                        fmt_total_dur(est_total)
+                                    ))
+                                    .size(11.5)
+                                    .color(TEXT_MUTED),
+                                );
+                            }
+                            ui.label(
+                                RichText::new("Uses crisp hard cuts right on the beat.")
+                                    .size(11.0)
+                                    .color(TEXT_MUTED),
+                            );
+                        }
                     });
 
                     ui.add_space(6.0);
@@ -2082,7 +2204,21 @@ impl ClipFarmApp {
                         {
                             self.config.save();
                         }
-                        if ui
+                        if self.clip_source == ClipSourceMode::Archive {
+                            let mut disabled_val = false;
+                            ui.add_enabled(
+                                false,
+                                egui::Checkbox::new(
+                                    &mut disabled_val,
+                                    "Move used clips to archive after stitching",
+                                ),
+                            );
+                            ui.label(
+                                RichText::new("Archive mode — original clips stay untouched")
+                                    .size(11.0)
+                                    .color(TEXT_MUTED),
+                            );
+                        } else if ui
                             .checkbox(
                                 &mut self.config.move_to_archive,
                                 "Move used clips to archive after stitching",
@@ -2234,53 +2370,141 @@ impl ClipFarmApp {
 
         // Main left panel: Folder selector + Clip list
         egui::CentralPanel::default().show_inside(ui, |ui| {
-            // Top controls row
+            // Top controls row: Source toggle (Active Clips | Archive (_used)) + folder selector
             ui.horizontal_wrapped(|ui| {
-                if !self.subfolders.is_empty() {
-                    ui.label("Folder:");
-                    let mut folder_changed = false;
-                    egui::ComboBox::from_id_salt("folder_combo")
-                        .selected_text(&self.selected_folder)
-                        .width(210.0)
-                        .show_ui(ui, |ui| {
-                            if ui
-                                .selectable_value(
-                                    &mut self.selected_folder,
-                                    ALL_CLIPS_LABEL.to_string(),
-                                    ALL_CLIPS_LABEL,
-                                )
-                                .changed()
-                            {
-                                folder_changed = true;
+                let mut source_changed = false;
+                let active_sel = self.clip_source == ClipSourceMode::Active;
+                if ui
+                    .selectable_label(active_sel, RichText::new("Active Clips").strong())
+                    .on_hover_text("Load clips from your active OBS / clips folder")
+                    .clicked()
+                    && !active_sel
+                {
+                    self.clip_source = ClipSourceMode::Active;
+                    source_changed = true;
+                }
+                let arch_label = if self.archive_clip_count > 0 {
+                    format!("Archive (_used) · {}", self.archive_clip_count)
+                } else {
+                    "Archive (_used)".to_string()
+                };
+                let arch_sel = self.clip_source == ClipSourceMode::Archive;
+                if ui
+                    .selectable_label(arch_sel, RichText::new(&arch_label).strong())
+                    .on_hover_text("Load all previously used clips from _used (including subfolders) in one click")
+                    .clicked()
+                    && !arch_sel
+                {
+                    self.clip_source = ClipSourceMode::Archive;
+                    self.selected_archive_folder = ALL_ARCHIVE_LABEL.to_string();
+                    source_changed = true;
+                }
+                if source_changed {
+                    self.refresh_clips();
+                }
+
+                ui.separator();
+
+                match self.clip_source {
+                    ClipSourceMode::Active => {
+                        if !self.subfolders.is_empty() {
+                            ui.label("Folder:");
+                            let mut folder_changed = false;
+                            egui::ComboBox::from_id_salt("folder_combo")
+                                .selected_text(&self.selected_folder)
+                                .width(200.0)
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.selected_folder,
+                                            ALL_CLIPS_LABEL.to_string(),
+                                            ALL_CLIPS_LABEL,
+                                        )
+                                        .changed()
+                                    {
+                                        folder_changed = true;
+                                    }
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.selected_folder,
+                                            TOP_LEVEL_LABEL.to_string(),
+                                            TOP_LEVEL_LABEL,
+                                        )
+                                        .changed()
+                                    {
+                                        folder_changed = true;
+                                    }
+                                    ui.separator();
+                                    for sub in &self.subfolders {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.selected_folder,
+                                                sub.clone(),
+                                                sub,
+                                            )
+                                            .changed()
+                                        {
+                                            folder_changed = true;
+                                        }
+                                    }
+                                });
+                            if folder_changed {
+                                self.refresh_clips();
                             }
-                            if ui
-                                .selectable_value(
-                                    &mut self.selected_folder,
-                                    TOP_LEVEL_LABEL.to_string(),
-                                    TOP_LEVEL_LABEL,
-                                )
-                                .changed()
-                            {
-                                folder_changed = true;
-                            }
-                            ui.separator();
-                            for sub in &self.subfolders {
+                        } else {
+                            ui.label(
+                                RichText::new(format!("Clips: {}", self.config.clips_dir.display()))
+                                    .color(TEXT_MUTED),
+                            );
+                        }
+                    }
+                    ClipSourceMode::Archive => {
+                        ui.label("Archive:");
+                        let mut arch_folder_changed = false;
+                        egui::ComboBox::from_id_salt("archive_folder_combo")
+                            .selected_text(&self.selected_archive_folder)
+                            .width(200.0)
+                            .show_ui(ui, |ui| {
                                 if ui
-                                    .selectable_value(&mut self.selected_folder, sub.clone(), sub)
+                                    .selectable_value(
+                                        &mut self.selected_archive_folder,
+                                        ALL_ARCHIVE_LABEL.to_string(),
+                                        ALL_ARCHIVE_LABEL,
+                                    )
                                     .changed()
                                 {
-                                    folder_changed = true;
+                                    arch_folder_changed = true;
                                 }
-                            }
-                        });
-                    if folder_changed {
-                        self.refresh_clips();
+                                if ui
+                                    .selectable_value(
+                                        &mut self.selected_archive_folder,
+                                        ARCHIVE_TOP_LEVEL_LABEL.to_string(),
+                                        ARCHIVE_TOP_LEVEL_LABEL,
+                                    )
+                                    .changed()
+                                {
+                                    arch_folder_changed = true;
+                                }
+                                if !self.archive_subfolders.is_empty() {
+                                    ui.separator();
+                                    for sub in &self.archive_subfolders {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.selected_archive_folder,
+                                                sub.clone(),
+                                                sub,
+                                            )
+                                            .changed()
+                                        {
+                                            arch_folder_changed = true;
+                                        }
+                                    }
+                                }
+                            });
+                        if arch_folder_changed {
+                            self.refresh_clips();
+                        }
                     }
-                } else {
-                    ui.label(
-                        RichText::new(format!("Clips: {}", self.config.clips_dir.display()))
-                            .color(TEXT_MUTED),
-                    );
                 }
 
                 if ui.button("Refresh").clicked() {
@@ -2329,14 +2553,20 @@ impl ClipFarmApp {
             // Bulk & Auto-order row
             let segs = self.compute_effective_segments();
             let included_count = segs.len();
-            let total_secs: f64 = {
+            let total_secs: f64 = if self.config.kill_montage_enabled {
+                let win = compute_beat_window_secs(
+                    self.music_analysis.as_ref().map(|a| a.bpm),
+                    self.config.kill_montage_beats,
+                );
+                win * (included_count as f64) + if included_count > 0 { self.config.outro_secs as f64 } else { 0.0 }
+            } else {
                 let raw_sum: f64 = segs.iter().map(|(_, s, e)| (e - s).max(0.0)).sum();
                 let xfade_overlap = if self.config.transition.xfade_name().is_some() && included_count > 1 {
                     (included_count - 1) as f64 * (self.config.transition_dur as f64)
                 } else {
                     0.0
                 };
-                (raw_sum - xfade_overlap).max(0.0) + self.config.outro_secs as f64
+                (raw_sum - xfade_overlap).max(0.0) + if included_count > 0 { self.config.outro_secs as f64 } else { 0.0 }
             };
 
             // Step 1/2: Ordering & AI Card
@@ -2349,18 +2579,30 @@ impl ClipFarmApp {
                         COLOR_INFO,
                     );
                     pill(ui, &format!("Est. {}", fmt_total_dur(total_secs)), ACCENT);
+                    if self.clip_source == ClipSourceMode::Archive {
+                        pill(ui, "Archive mode — original clips stay untouched", TEXT_MUTED);
+                    }
+                    if self.config.kill_montage_enabled {
+                        pill(ui, "KILL MONTAGE", COLOR_WARN);
+                    }
                 });
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Include All").clicked() {
+                    if ui.button("Select All").clicked() {
                         for c in &mut self.clips {
                             c.included = true;
                         }
                     }
-                    if ui.button("Clear All").clicked() {
+                    if ui.button("Clear Selection").clicked() {
                         for c in &mut self.clips {
                             c.included = false;
                         }
+                    }
+                    if ui.button("Shuffle").clicked() {
+                        apply_auto_order(&mut self.clips, AutoOrderPreset::Shuffle);
+                        self.ai_clip_badges.clear();
+                        self.ai_opener_status.clear();
+                        self.set_status("Shuffled clips", false);
                     }
                     ui.separator();
                     ui.menu_button("Sort Order v", |ui| {

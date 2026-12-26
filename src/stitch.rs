@@ -20,6 +20,114 @@ pub struct CompanionShortAiConfig {
     pub vibe: String,
 }
 
+pub const DEFAULT_KILL_WINDOW_SECS: f64 = 3.5;
+
+#[derive(Debug, Clone)]
+pub struct KillMontageConfig {
+    pub beats_per_cut: u32,
+    /// Optional pre-detected BPM from the UI; when None and music_path is set,
+    /// run_stitch auto-detects BPM from music_path during prep.
+    pub known_bpm: Option<f64>,
+}
+
+/// Compute the cut duration in seconds for a beat-synced kill montage segment.
+/// Falls back to `DEFAULT_KILL_WINDOW_SECS` (3.5s) when no valid BPM is available.
+pub fn compute_beat_window_secs(bpm: Option<f64>, beats_per_cut: u32) -> f64 {
+    match bpm {
+        Some(b) if b.is_finite() && (40.0..=240.0).contains(&b) => {
+            let beats = beats_per_cut.clamp(1, 32) as f64;
+            (beats * 60.0 / b).clamp(0.75, 20.0)
+        }
+        _ => DEFAULT_KILL_WINDOW_SECS,
+    }
+}
+
+/// Compute the `(start, end)` trim window of length `window_secs` centered slightly
+/// before `peak_sec` (~65% lead-in, ~35% aftermath so the kill/explosion lands near
+/// the climax/beat drop), cleanly clamped to `[0.0, clip_dur]`.
+pub fn climax_trim_window(peak_sec: f64, clip_dur: f64, window_secs: f64) -> (f64, f64) {
+    if !clip_dur.is_finite() || clip_dur <= 0.0 {
+        return (0.0, 0.0);
+    }
+    if !window_secs.is_finite() || window_secs <= 0.0 || clip_dur <= window_secs {
+        return (0.0, clip_dur);
+    }
+    let peak = if peak_sec.is_finite() {
+        peak_sec.clamp(0.0, clip_dur)
+    } else {
+        clip_dur * 0.65
+    };
+    let lead = window_secs * 0.65;
+    let mut start = peak - lead;
+    let mut end = start + window_secs;
+    if start < 0.0 {
+        start = 0.0;
+        end = window_secs.min(clip_dur);
+    } else if end > clip_dur {
+        end = clip_dur;
+        start = (clip_dur - window_secs).max(0.0);
+    }
+    (start, end)
+}
+
+/// Archive mode must never move or duplicate clips from `_used`.
+pub fn effective_move_to_archive(in_archive_mode: bool, config_move_to_archive: bool) -> bool {
+    if in_archive_mode {
+        false
+    } else {
+        config_move_to_archive
+    }
+}
+
+/// Fast single-peak kill/explosion locator for a clip.
+/// Uses fast 8 kHz mono audio RMS + burst scoring when audio is present,
+/// falling back to downsampled frame action scoring or 65% into the clip.
+pub fn find_clip_peak_sec(ffmpeg: &Path, path: &Path, clip_dur: f64, has_audio: bool) -> f64 {
+    if !clip_dur.is_finite() || clip_dur <= 0.5 {
+        return (clip_dur.max(0.0)) * 0.5;
+    }
+    if has_audio {
+        const SR: u32 = 8000;
+        const BIN: f64 = 0.25;
+        if let Ok(samples) = crate::ffmpeg::decode_audio_pcm_f32(ffmpeg, path, SR) {
+            let rms = crate::shorts::rms_bins(&samples, SR, BIN);
+            let max_rms = rms.iter().copied().fold(0.0f32, f32::max);
+            if !rms.is_empty() && max_rms > 1e-4 {
+                let bursts = crate::shorts::burst_scores(&rms);
+                let mut best_i = 0usize;
+                let mut best_s = -1.0f32;
+                for i in 0..rms.len() {
+                    let b = bursts.get(i).copied().unwrap_or(0.0);
+                    let r = rms[i] / max_rms;
+                    let score = 0.65 * b + 0.35 * r;
+                    if score > best_s {
+                        best_s = score;
+                        best_i = i;
+                    }
+                }
+                return ((best_i as f64 + 0.5) * BIN).clamp(0.0, clip_dur);
+            }
+        }
+    }
+    // Silent or audio-decode fallback: sample up to 8 tiny frames and score visual action.
+    let n_samples = 8usize;
+    let mut best_t = clip_dur * 0.65;
+    let mut best_score = -1.0f32;
+    for k in 0..n_samples {
+        let t = clip_dur * (k as f64 + 0.5) / (n_samples as f64);
+        if let Ok(png) = crate::ffmpeg::grab_frame_png(ffmpeg, path, t, Some(160)) {
+            if let Ok(img) = image::load_from_memory(&png) {
+                let s = crate::ollama::action_score(&img.to_rgba8());
+                if s > best_score {
+                    best_score = s;
+                    best_t = t;
+                }
+            }
+        }
+    }
+    best_t.clamp(0.0, clip_dur)
+}
+
 #[derive(Debug, Clone)]
 pub struct StitchJob {
     pub ffmpeg: PathBuf,
@@ -41,6 +149,7 @@ pub struct StitchJob {
     pub render_companion_short: bool,
     pub companion_short_max_secs: u32,
     pub companion_short_ai: Option<CompanionShortAiConfig>,
+    pub kill_montage: Option<KillMontageConfig>,
 }
 
 #[derive(Debug, Clone)]
@@ -351,6 +460,55 @@ where
         infos.push((seg.path.clone(), info, start, dur));
     }
 
+    let mut prep_base_pct: f32 = 0.04;
+    if let Some(ref km) = job.kill_montage {
+        let mut bpm = km
+            .known_bpm
+            .filter(|b| b.is_finite() && (40.0..=240.0).contains(b));
+        if bpm.is_none() {
+            if let Some(ref mp) = job.music_path {
+                if mp.is_file() {
+                    on_progress(0.03, "Detecting music BPM for beat sync...");
+                    bpm = crate::audio::analyze_music_file(&job.ffmpeg, mp)
+                        .ok()
+                        .map(|a| a.bpm)
+                        .filter(|b| b.is_finite() && (40.0..=240.0).contains(b));
+                }
+            }
+        }
+        let beat_win = compute_beat_window_secs(bpm, km.beats_per_cut);
+        let total = infos.len().max(1);
+        for (idx, (path, info, start, dur)) in infos.iter_mut().enumerate() {
+            let pct = 0.04 + 0.10 * ((idx + 1) as f32 / total as f32);
+            on_progress(
+                pct,
+                &format!("Scanning peak kill moments ({}/{})...", idx + 1, total),
+            );
+            let peak = find_clip_peak_sec(&job.ffmpeg, path, info.duration, info.has_audio);
+            let (ws, we) = climax_trim_window(peak, info.duration, beat_win);
+            *start = ws;
+            *dur = (we - ws).max(0.2);
+        }
+        if let Some(b) = bpm {
+            on_progress(
+                0.15,
+                &format!("Syncing cuts to {:.0} BPM ({:.2}s per kill)...", b, beat_win),
+            );
+        } else {
+            on_progress(
+                0.15,
+                &format!("Syncing cuts ({:.2}s per kill)...", beat_win),
+            );
+        }
+        prep_base_pct = 0.16;
+    }
+
+    let effective_transition = if job.kill_montage.is_some() {
+        TransitionPreset::InstantCut
+    } else {
+        job.transition
+    };
+
     let first_info = &infos[0].1;
     let fps = first_info.fps.round().clamp(24.0, 60.0) as u32;
     let (out_w, out_h) = match job.output_preset {
@@ -426,7 +584,7 @@ where
             if keep_game_audio { Some("[a0]".to_string()) } else { None },
             infos[0].3,
         )
-    } else if let Some(xfade_name) = job.transition.xfade_name() {
+    } else if let Some(xfade_name) = effective_transition.xfade_name() {
         let mut prev_v = "[v0]".to_string();
         let mut prev_a = "[a0]".to_string();
         let mut acc_dur = infos[0].3;
@@ -583,13 +741,15 @@ where
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     let main_max_pct: f32 = if job.render_companion_short { 0.55 } else { 0.98 };
-    let main_prefix = if job.render_companion_short {
+    let main_prefix = if job.kill_montage.is_some() {
+        "Rendering Beat-Synced Kill Montage"
+    } else if job.render_companion_short {
         "Rendering main video"
     } else {
         "Encoding"
     };
     on_progress(
-        0.04,
+        prep_base_pct,
         &format!(
             "{main_prefix}: {} clip(s) with {} ({out_w}x{out_h})...",
             n,
@@ -621,7 +781,7 @@ where
                     } else {
                         0.5
                     };
-                    let mapped_pct = (0.04 + raw_pct * (main_max_pct - 0.04)).clamp(0.04, main_max_pct);
+                    let mapped_pct = (prep_base_pct + raw_pct * (main_max_pct - prep_base_pct)).clamp(prep_base_pct, main_max_pct);
                     on_progress(
                         mapped_pct,
                         &format!(

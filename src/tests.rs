@@ -425,6 +425,7 @@ mod tests {
             music_path: None,
             move_to_archive: false,
             output_label: "unit_stitch".to_string(),
+            kill_montage: None,
         };
 
         let res = run_stitch(&job, |_pct, _msg| {}).expect("run_stitch failed");
@@ -1956,5 +1957,140 @@ mod v030_tests {
                 });
             });
         }
+    }
+
+    #[test]
+    fn test_archive_recursive_scan_and_subfolders() {
+        use crate::library::{
+            count_archive_clips, list_archive_subfolders, scan_archive_clips, ALL_ARCHIVE_LABEL,
+            ARCHIVE_TOP_LEVEL_LABEL,
+        };
+
+        let tmp = std::env::temp_dir().join(format!("clipfarm_archive_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let arch = tmp.join("_used");
+        let sub_a = arch.join("2026-12-20");
+        let sub_nested = arch.join("2026-12-21").join("session_2");
+        let dot_dir = arch.join(".hidden");
+        std::fs::create_dir_all(&sub_a).unwrap();
+        std::fs::create_dir_all(&sub_nested).unwrap();
+        std::fs::create_dir_all(&dot_dir).unwrap();
+
+        std::fs::write(arch.join("top_kill.mp4"), b"vid").unwrap();
+        std::fs::write(arch.join("notes.txt"), b"ignore").unwrap();
+        std::fs::write(sub_a.join("fight1.mkv"), b"vid").unwrap();
+        std::fs::write(sub_a.join("thumb.jpg"), b"ignore").unwrap();
+        std::fs::write(sub_nested.join("boss_kill.mov"), b"vid").unwrap();
+        std::fs::write(dot_dir.join("secret.mp4"), b"ignore").unwrap();
+
+        assert_eq!(count_archive_clips(&arch), 3);
+
+        let subs = list_archive_subfolders(&arch);
+        assert!(subs.contains(&"2026-12-20".to_string()));
+        assert!(subs.contains(&"2026-12-21".to_string()));
+        assert!(subs.contains(&"2026-12-21/session_2".to_string()));
+        assert!(!subs.iter().any(|s| s.contains(".hidden")));
+
+        let all = scan_archive_clips(&arch, ALL_ARCHIVE_LABEL);
+        assert_eq!(all.len(), 3);
+        let names: Vec<&str> = all.iter().map(|c| c.name.as_str()).collect();
+        assert!(names.contains(&"top_kill.mp4"));
+        assert!(names.contains(&"fight1.mkv"));
+        assert!(names.contains(&"boss_kill.mov"));
+        let nested_entry = all.iter().find(|c| c.name == "boss_kill.mov").unwrap();
+        assert_eq!(nested_entry.subfolder, "2026-12-21/session_2");
+
+        let top = scan_archive_clips(&arch, ARCHIVE_TOP_LEVEL_LABEL);
+        assert_eq!(top.len(), 1);
+        assert_eq!(top[0].name, "top_kill.mp4");
+
+        let only_sub = scan_archive_clips(&arch, "2026-12-21");
+        assert_eq!(only_sub.len(), 1);
+        assert_eq!(only_sub[0].name, "boss_kill.mov");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_beat_synced_kill_window_math() {
+        use crate::stitch::{climax_trim_window, compute_beat_window_secs, DEFAULT_KILL_WINDOW_SECS};
+
+        // 120 BPM: 4 beats = 2.0s, 8 beats = 4.0s, 16 beats = 8.0s
+        assert!((compute_beat_window_secs(Some(120.0), 4) - 2.0).abs() < 1e-6);
+        assert!((compute_beat_window_secs(Some(120.0), 8) - 4.0).abs() < 1e-6);
+        assert!((compute_beat_window_secs(Some(120.0), 16) - 8.0).abs() < 1e-6);
+
+        // 128 BPM, 8 beats = 3.75s
+        assert!((compute_beat_window_secs(Some(128.0), 8) - 3.75).abs() < 1e-6);
+
+        // Missing or invalid BPM falls back cleanly to DEFAULT_KILL_WINDOW_SECS (3.5s)
+        assert!((compute_beat_window_secs(None, 8) - DEFAULT_KILL_WINDOW_SECS).abs() < 1e-6);
+        assert!((compute_beat_window_secs(Some(0.0), 8) - DEFAULT_KILL_WINDOW_SECS).abs() < 1e-6);
+        assert!((compute_beat_window_secs(Some(f64::NAN), 8) - DEFAULT_KILL_WINDOW_SECS).abs() < 1e-6);
+
+        // Middle of clip: 65% lead-in, 35% aftermath
+        let (s, e) = climax_trim_window(10.0, 30.0, 4.0);
+        assert!((s - 7.4).abs() < 1e-6, "got start={s}");
+        assert!((e - 11.4).abs() < 1e-6, "got end={e}");
+
+        // Near start of clip: clamps cleanly to [0.0, window]
+        let (s, e) = climax_trim_window(0.5, 20.0, 4.0);
+        assert!((s - 0.0).abs() < 1e-6);
+        assert!((e - 4.0).abs() < 1e-6);
+
+        // Near end of clip: clamps cleanly to [clip_dur - window, clip_dur]
+        let (s, e) = climax_trim_window(19.5, 20.0, 4.0);
+        assert!((s - 16.0).abs() < 1e-6);
+        assert!((e - 20.0).abs() < 1e-6);
+
+        // Clip shorter than window: keeps full clip [0.0, clip_dur]
+        let (s, e) = climax_trim_window(1.2, 2.5, 4.0);
+        assert!((s - 0.0).abs() < 1e-6);
+        assert!((e - 2.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_archive_mode_disables_move_to_archive() {
+        use crate::config::{OutputPreset, TransitionPreset};
+        use crate::ffmpeg::EncoderKind;
+        use crate::stitch::{effective_move_to_archive, KillMontageConfig, StitchJob};
+        use std::path::PathBuf;
+
+        // Archive mode always forces move_to_archive = false even when user config is true
+        assert!(!effective_move_to_archive(true, true));
+        assert!(!effective_move_to_archive(true, false));
+
+        // Active mode respects user config
+        assert!(effective_move_to_archive(false, true));
+        assert!(!effective_move_to_archive(false, false));
+
+        // Verify StitchJob constructed in Archive mode carries move_to_archive = false
+        let job = StitchJob {
+            ffmpeg: PathBuf::from("ffmpeg"),
+            ffprobe: PathBuf::from("ffprobe"),
+            segments: Vec::new(),
+            clips_root: PathBuf::from("/clips"),
+            output_dir: PathBuf::from("/clips/_compiled"),
+            archive_dir: PathBuf::from("/clips/_used"),
+            output_preset: OutputPreset::Original,
+            crop_ultrawide_16_9: false,
+            encoder: EncoderKind::Libx264,
+            transition: TransitionPreset::InstantCut,
+            transition_dur: 0.4,
+            outro_secs: 0,
+            mute_game_audio: false,
+            music_path: None,
+            move_to_archive: effective_move_to_archive(true, true),
+            output_label: "archive_clips_montage".to_string(),
+            render_companion_short: false,
+            companion_short_max_secs: 120,
+            companion_short_ai: None,
+            kill_montage: Some(KillMontageConfig {
+                beats_per_cut: 8,
+                known_bpm: Some(128.0),
+            }),
+        };
+        assert!(!job.move_to_archive);
+        assert_eq!(job.kill_montage.as_ref().unwrap().beats_per_cut, 8);
     }
 }
