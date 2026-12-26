@@ -1890,8 +1890,75 @@ pub fn build_music_preview_args(target: &str, volume: u8, start_secs: f64) -> Ve
     args
 }
 
+/// How long after starting a preview we watch for ffplay dying immediately (bad file,
+/// missing audio device, unsupported URL, ...). Failures after this are still reported
+/// when ffplay exits with a non-zero status.
+pub const PREVIEW_STARTUP_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
+
+static PREVIEW_LOG_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// ffplay reports failures such as "No such file or directory" or "Invalid data found"
+/// on stderr while still exiting with status 0, so stderr has to be inspected.
+pub fn ffplay_stderr_indicates_error(stderr: &str) -> bool {
+    stderr.lines().any(|l| {
+        let l = l.to_ascii_lowercase();
+        [
+            "no such file",
+            "invalid data",
+            "error",
+            "failed",
+            "could not",
+            "cannot",
+            "unable to",
+            "not found",
+            "server returned",
+            "permission denied",
+            "connection refused",
+            "no such device",
+        ]
+        .iter()
+        .any(|k| l.contains(k))
+    })
+}
+
+/// Turn ffplay's stderr into a short, user-facing message.
+pub fn summarize_ffplay_error(target: &str, stderr: &str, code: Option<i32>) -> String {
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let detail = lines
+        .iter()
+        .rev()
+        .find(|l| ffplay_stderr_indicates_error(l))
+        .or(lines.last())
+        .map(|l| {
+            // Drop a leading "<path/url>: " prefix so local folders aren't echoed back.
+            let l = l.to_string();
+            match l.strip_prefix(target).and_then(|r| r.strip_prefix(": ")) {
+                Some(rest) if !rest.trim().is_empty() => rest.trim().to_string(),
+                _ => l,
+            }
+        })
+        .unwrap_or_else(|| match code {
+            Some(c) => format!("ffplay exited with code {c}"),
+            None => "ffplay exited unexpectedly".to_string(),
+        });
+    let name = if target.starts_with("http://") || target.starts_with("https://") {
+        target.to_string()
+    } else {
+        Path::new(target)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| target.to_string())
+    };
+    format!("Couldn't play preview of {name}: {detail}")
+}
+
 /// Plays one preview at a time with ffplay (no window) and live volume control.
 /// Changing volume while playing restarts ffplay seamlessly at the approximate elapsed position.
+/// ffplay's stderr is captured so playback failures can be shown in the UI instead of failing silently.
 pub struct PreviewPlayer {
     child: Option<Child>,
     current: Option<String>,
@@ -1899,6 +1966,8 @@ pub struct PreviewPlayer {
     started_at: Option<std::time::Instant>,
     start_offset: f64,
     volume: u8,
+    stderr_log: Option<PathBuf>,
+    last_error: Option<String>,
 }
 
 impl PreviewPlayer {
@@ -1910,6 +1979,8 @@ impl PreviewPlayer {
             started_at: None,
             start_offset: 0.0,
             volume: 45,
+            stderr_log: None,
+            last_error: None,
         }
     }
 
@@ -1925,15 +1996,42 @@ impl PreviewPlayer {
         start_secs: f64,
     ) -> Result<(), String> {
         self.stop();
+        self.last_error = None;
         let vol = volume.min(100);
         let args = build_music_preview_args(target, vol, start_secs);
-        let child = crate::ffmpeg::cmd_no_window(ffplay)
+        let n = PREVIEW_LOG_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let log = std::env::temp_dir().join(format!(
+            "clipfarm-preview-{}-{n}.log",
+            std::process::id()
+        ));
+        let stderr_cfg = match std::fs::File::create(&log) {
+            Ok(f) => std::process::Stdio::from(f),
+            Err(_) => std::process::Stdio::null(),
+        };
+        let mut child = crate::ffmpeg::cmd_no_window(ffplay)
             .args(&args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stderr(stderr_cfg)
             .spawn()
-            .map_err(|e| format!("Could not start ffplay: {e}"))?;
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&log);
+                format!("Could not start ffplay ({}): {e}", ffplay.display())
+            })?;
+        self.stderr_log = log.is_file().then(|| log.clone());
+        // Catch instant failures (e.g. ffplay missing a DLL, unreadable file) right away so the
+        // caller can show the error. Slower failures are picked up by `playing()` / `poll_error()`.
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        if let Ok(Some(status)) = child.try_wait() {
+            let err = self.read_stderr_log();
+            self.cleanup_stderr_log();
+            // ffplay exits with code 0 even when it cannot open the input, so any error
+            // text on stderr counts as a failure too.
+            if !status.success() || ffplay_stderr_indicates_error(&err) {
+                return Err(summarize_ffplay_error(target, &err, status.code()));
+            }
+            // Exited cleanly right away with no errors: a very short clip finished. Not an error.
+        }
         self.child = Some(child);
         self.current = Some(target.to_string());
         self.ffplay_path = Some(ffplay.to_path_buf());
@@ -1941,6 +2039,31 @@ impl PreviewPlayer {
         self.start_offset = start_secs.max(0.0);
         self.volume = vol;
         Ok(())
+    }
+
+    fn read_stderr_log(&self) -> String {
+        self.stderr_log
+            .as_ref()
+            .and_then(|p| std::fs::read(p).ok())
+            .map(|b| String::from_utf8_lossy(&b).to_string())
+            .unwrap_or_default()
+    }
+
+    fn cleanup_stderr_log(&mut self) {
+        if let Some(p) = self.stderr_log.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    /// Take the most recent playback error (if any) so the UI can display it.
+    pub fn take_error(&mut self) -> Option<String> {
+        self.last_error.take()
+    }
+
+    /// True while a preview process is active (used to keep the UI repainting so
+    /// asynchronous playback failures are noticed promptly).
+    pub fn is_active(&self) -> bool {
+        self.child.is_some()
     }
 
     /// Update volume; if a track is currently playing, restart seamlessly at current position.
@@ -1952,7 +2075,9 @@ impl PreviewPlayer {
         self.volume = vol;
         if let (Some(target), Some(ffplay)) = (self.playing(), self.ffplay_path.clone()) {
             let elapsed = self.elapsed_secs();
-            let _ = self.play_with_volume(&ffplay, &target, vol, elapsed);
+            if let Err(e) = self.play_with_volume(&ffplay, &target, vol, elapsed) {
+                self.last_error = Some(e);
+            }
         }
     }
 
@@ -1969,22 +2094,37 @@ impl PreviewPlayer {
             let _ = c.kill();
             let _ = c.wait();
         }
+        self.cleanup_stderr_log();
         self.current = None;
         self.started_at = None;
         self.start_offset = 0.0;
     }
 
     /// Returns the currently playing target, clearing it if playback finished on its own.
+    /// If ffplay exited with an error, the message is stored for `take_error()`.
     pub fn playing(&mut self) -> Option<String> {
         if let Some(c) = self.child.as_mut() {
-            match c.try_wait() {
-                Ok(Some(_)) | Err(_) => {
-                    self.child = None;
-                    self.current = None;
-                    self.started_at = None;
-                    self.start_offset = 0.0;
+            let finished = match c.try_wait() {
+                Ok(Some(status)) => {
+                    let err = self.read_stderr_log();
+                    if !status.success() || ffplay_stderr_indicates_error(&err) {
+                        let target = self.current.clone().unwrap_or_default();
+                        self.last_error = Some(summarize_ffplay_error(&target, &err, status.code()));
+                    }
+                    true
                 }
-                Ok(None) => {}
+                Err(e) => {
+                    self.last_error = Some(format!("Preview playback error: {e}"));
+                    true
+                }
+                Ok(None) => false,
+            };
+            if finished {
+                self.child = None;
+                self.current = None;
+                self.started_at = None;
+                self.start_offset = 0.0;
+                self.cleanup_stderr_log();
             }
         }
         self.current.clone()

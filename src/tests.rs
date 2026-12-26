@@ -2094,3 +2094,158 @@ mod v030_tests {
         assert_eq!(job.kill_montage.as_ref().unwrap().beats_per_cut, 8);
     }
 }
+
+#[cfg(test)]
+mod v041_preview_tests {
+    use crate::music::{ffplay_stderr_indicates_error, summarize_ffplay_error, PreviewPlayer};
+    use std::path::{Path, PathBuf};
+
+    /// Regression: v0.3.0 wrapped the Music tab in an outer ScrollArea and re-declared
+    /// preview_toggle, download_track_req, copy_text, delete_req and reveal_req inside it.
+    /// The inner copies shadowed the outer ones that the handlers read, so online "Preview",
+    /// local "Play", Download, Credit, Show and Delete silently did nothing.
+    #[test]
+    fn test_music_ui_request_vars_declared_once() {
+        let src = include_str!("music_ui.rs");
+        for var in [
+            "preview_toggle",
+            "download_track_req",
+            "copy_text",
+            "delete_req",
+            "reveal_req",
+            "use_req",
+            "use_short_req",
+        ] {
+            let needle = format!("let mut {var}");
+            let count = src.matches(&needle).count();
+            assert_eq!(count, 1, "{var} must be declared exactly once in music_ui.rs (found {count}); a second declaration shadows the handler's variable");
+        }
+        assert!(src.contains("preview_toggle = Some((t.audio_url.clone(), t.title.clone()))"));
+        assert!(src.contains("preview_toggle = Some((key.clone(), t.file_name.clone()))"));
+        assert!(src.contains("if let Some((target, label)) = preview_toggle"));
+    }
+
+    #[test]
+    fn test_ffplay_stderr_error_detection() {
+        // ffplay exits 0 on these, so stderr is the only signal.
+        assert!(ffplay_stderr_indicates_error(
+            "C:\\music\\missing.mp3: No such file or directory\n"
+        ));
+        assert!(ffplay_stderr_indicates_error(
+            "[mp3 @ 000] Failed to find two consecutive MPEG audio frames.\nbad.mp3: Invalid data found when processing input\n"
+        ));
+        assert!(ffplay_stderr_indicates_error(
+            "https://example.com/a.mp3: Server returned 403 Forbidden (access denied)\n"
+        ));
+        assert!(!ffplay_stderr_indicates_error(""));
+        assert!(!ffplay_stderr_indicates_error("   \n"));
+    }
+
+    #[test]
+    fn test_summarize_ffplay_error_messages() {
+        let msg = summarize_ffplay_error(
+            "/some/dir/My Song.mp3",
+            "[mp3 @ 0x1] Failed to find two consecutive MPEG audio frames.\n/some/dir/My Song.mp3: Invalid data found when processing input\n",
+            Some(0),
+        );
+        assert!(msg.starts_with("Couldn't play preview of My Song.mp3:"), "{msg}");
+        assert!(msg.contains("Invalid data"), "{msg}");
+        assert!(!msg.contains("/some/dir"), "local directory should not leak into the message: {msg}");
+
+        let url = summarize_ffplay_error("https://example.com/track.mp3", "", Some(1));
+        assert!(url.contains("https://example.com/track.mp3"), "{url}");
+        assert!(url.contains("code 1"), "{url}");
+    }
+
+    /// Waits briefly for an asynchronous playback failure to be recorded.
+    fn wait_for_error(p: &mut PreviewPlayer) -> Option<String> {
+        for _ in 0..40 {
+            let _ = p.playing();
+            if let Some(e) = p.take_error() {
+                return Some(e);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        None
+    }
+
+    fn ffplay() -> Option<PathBuf> {
+        crate::ffmpeg::find_tool("ffplay")
+    }
+
+    fn make_tone(dir: &Path, name: &str, secs: f64) -> Option<PathBuf> {
+        let ffmpeg = crate::ffmpeg::find_tool("ffmpeg")?;
+        let out = dir.join(name);
+        let st = crate::ffmpeg::cmd_no_window(&ffmpeg)
+            .args(["-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(format!("sine=frequency=440:duration={secs}"))
+            .arg(&out)
+            .status()
+            .ok()?;
+        st.success().then_some(out)
+    }
+
+    #[test]
+    fn test_preview_player_missing_file_reports_error() {
+        let Some(fp) = ffplay() else { return };
+        let mut p = PreviewPlayer::new();
+        let missing = std::env::temp_dir().join("clipfarm_v041_missing_track.mp3");
+        let _ = std::fs::remove_file(&missing);
+        let res = p.play_with_volume(&fp, &missing.to_string_lossy(), 45, 0.0);
+        // Reported either right at start or asynchronously once ffplay exits.
+        let e = match res {
+            Err(e) => e,
+            Ok(()) => wait_for_error(&mut p).expect("missing file should be reported as an error"),
+        };
+        assert!(e.contains("Couldn't play preview"), "{e}");
+        assert!(p.playing().is_none());
+    }
+
+    #[test]
+    fn test_preview_player_corrupt_file_reports_error() {
+        let Some(fp) = ffplay() else { return };
+        let bad = std::env::temp_dir().join("clipfarm_v041_corrupt_track.mp3");
+        std::fs::write(&bad, b"this is not audio").unwrap();
+        let mut p = PreviewPlayer::new();
+        let res = p.play_with_volume(&fp, &bad.to_string_lossy(), 45, 0.0);
+        let e = match res {
+            Err(e) => e,
+            Ok(()) => wait_for_error(&mut p).expect("corrupt file should be reported as an error"),
+        };
+        p.stop();
+        let _ = std::fs::remove_file(&bad);
+        assert!(e.contains("Couldn't play preview"), "{e}");
+    }
+
+    #[test]
+    fn test_preview_player_local_play_volume_and_stop() {
+        let Some(fp) = ffplay() else { return };
+        let dir = std::env::temp_dir().join("clipfarm v041 preview dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        let Some(tone) = make_tone(&dir, "tone track.wav", 6.0) else { return };
+        let key = tone.to_string_lossy().to_string();
+        let mut p = PreviewPlayer::new();
+        match p.play_with_volume(&fp, &key, 30, 0.0) {
+            Ok(()) => {}
+            Err(e) => {
+                // Headless CI machines may have no audio device; that must surface as an error, not silence.
+                assert!(e.contains("Couldn't play preview"), "{e}");
+                return;
+            }
+        }
+        assert_eq!(p.playing().as_deref(), Some(key.as_str()));
+        assert!(p.is_active());
+        assert!(p.take_error().is_none());
+        p.set_volume(60);
+        assert_eq!(p.playing().as_deref(), Some(key.as_str()), "volume change should keep the preview playing");
+        assert!(p.take_error().is_none());
+        p.stop();
+        assert!(p.playing().is_none());
+        assert!(!p.is_active());
+        assert!(p.take_error().is_none());
+        p.play_with_volume(&fp, &key, 30, 0.0).expect("restart preview");
+        assert_eq!(p.playing().as_deref(), Some(key.as_str()));
+        p.stop();
+        let _ = std::fs::remove_file(&tone);
+    }
+}

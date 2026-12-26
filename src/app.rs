@@ -2010,6 +2010,14 @@ impl ClipFarmApp {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(RichText::new(fname).strong());
                                 let key = mp.to_string_lossy().to_string();
+                                let _ = self.stitch_music_preview.playing();
+                                if let Some(err) = self.stitch_music_preview.take_error() {
+                                    self.set_status(&err, true);
+                                }
+                                if self.stitch_music_preview.is_active() {
+                                    ui.ctx()
+                                        .request_repaint_after(std::time::Duration::from_millis(250));
+                                }
                                 let playing = self.stitch_music_preview.playing().as_deref() == Some(key.as_str());
                                 if ui.small_button(if playing { "Stop" } else { "Preview" }).clicked() {
                                     if playing {

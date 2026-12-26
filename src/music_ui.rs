@@ -439,6 +439,14 @@ impl MusicUi {
 
 
         let playing = self.preview.playing();
+        if let Some(err) = self.preview.take_error() {
+            actions.push(MusicAction::Status(err, true));
+            self.now_playing_label.clear();
+        }
+        if self.preview.is_active() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(250));
+        }
         let mut preview_toggle: Option<(String, String)> = None;
         let mut download_track_req: Option<OnlineTrack> = None;
         let mut copy_text: Option<String> = None;
@@ -746,10 +754,10 @@ impl MusicUi {
             );
         }
 
+        // NOTE: preview_toggle / download_track_req / copy_text are declared once, before the
+        // outer scroll area. Re-declaring them here used to shadow the outer variables, so
+        // Preview / Play / Download / Credit clicks were silently dropped (fixed in v0.4.1).
         let playing = self.preview.playing();
-        let mut preview_toggle: Option<(String, String)> = None;
-        let mut download_track_req: Option<OnlineTrack> = None;
-        let mut copy_text: Option<String> = None;
 
         let avail = ui.available_height();
         egui::ScrollArea::vertical()
@@ -878,8 +886,7 @@ impl MusicUi {
             }
         });
 
-        let mut delete_req: Option<PathBuf> = None;
-        let mut reveal_req: Option<PathBuf> = None;
+        // delete_req / reveal_req are declared once before the outer scroll area (see note above).
         egui::ScrollArea::vertical()
             .id_salt("music_library")
             .show(ui, |ui| {

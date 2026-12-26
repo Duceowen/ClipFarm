@@ -913,6 +913,13 @@ impl ShortsUi {
                     if let Some(ref mp) = self.music_path.clone() {
                         let key = mp.to_string_lossy().to_string();
                         let playing = self.music_preview.playing().as_deref() == Some(key.as_str());
+                        if let Some(err) = self.music_preview.take_error() {
+                            actions.push(ShortsAction::Status(err, true));
+                        }
+                        if self.music_preview.is_active() {
+                            ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_millis(250));
+                        }
                         if ui.button(if playing { "Stop Preview" } else { "Preview" }).clicked() {
                             if playing {
                                 self.music_preview.stop();
