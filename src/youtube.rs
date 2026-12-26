@@ -307,6 +307,21 @@ pub fn format_content_range(start: u64, end_inclusive: u64, total: u64) -> Strin
     format!("bytes {start}-{end_inclusive}/{total}")
 }
 
+/// Parse the `Range` header of a `308 Resume Incomplete` response
+/// (e.g. `bytes=0-8388607`) and return the next byte offset to send from
+/// (the stored end byte + 1). Returns `None` when the header is missing or malformed.
+pub fn parse_resume_range_next_offset(range_header: &str) -> Option<u64> {
+    let value = range_header.trim();
+    let value = value
+        .strip_prefix("bytes=")
+        .or_else(|| value.strip_prefix("bytes "))
+        .unwrap_or(value)
+        .trim();
+    let (_start, end) = value.split_once('-')?;
+    let end: u64 = end.trim().parse().ok()?;
+    end.checked_add(1)
+}
+
 /// Percent-encode a string for URL query parameters or form bodies.
 pub fn url_encode(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -398,6 +413,11 @@ fn http_agent(timeout_secs: u64) -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(timeout_secs)))
         .http_status_as_error(false)
+        // YouTube resumable uploads answer intermediate chunk PUTs with
+        // "308 Resume Incomplete" and NO Location header. ureq treats 308 as a
+        // redirect by default and fails with "protocol: missing a location header".
+        // Never follow redirects: hand every 3xx back to the caller as a response.
+        .max_redirects(0)
         .user_agent("ClipFarm-Studio/0.2")
         .build()
         .into()
@@ -761,85 +781,19 @@ pub fn upload_video_resumable(
         .ok_or_else(|| "YouTube did not return a resumable upload Location URL.".to_string())?
         .to_string();
 
-    // Stream file in 8 MiB chunks
-    let mut file = File::open(video_path)
-        .map_err(|e| format!("Could not open video file for upload: {e}"))?;
-    let mut buf = vec![0u8; UPLOAD_CHUNK_BYTES];
-    let mut offset: u64 = 0;
-    let started = Instant::now();
+    // Stream file in chunks on the resumable session URL.
     let chunk_agent = http_agent(300);
-    let mut video_id: Option<String> = None;
+    let video_id = upload_chunks(
+        &chunk_agent,
+        &upload_url,
+        mime,
+        video_path,
+        total_bytes,
+        UPLOAD_CHUNK_BYTES,
+        cancel,
+        &mut on_progress,
+    )?;
 
-    while offset < total_bytes {
-        if cancel.load(Ordering::Relaxed) {
-            return Err("Upload cancelled.".to_string());
-        }
-
-        // Fill up to UPLOAD_CHUNK_BYTES (or EOF)
-        let mut filled = 0usize;
-        while filled < UPLOAD_CHUNK_BYTES {
-            let n = file
-                .read(&mut buf[filled..])
-                .map_err(|e| format!("Failed reading video file: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            filled += n;
-        }
-        if filled == 0 {
-            break;
-        }
-
-        let end_inclusive = offset + filled as u64 - 1;
-        let content_range = format_content_range(offset, end_inclusive, total_bytes);
-
-        let mut put_resp = chunk_agent
-            .put(&upload_url)
-            .header("Content-Type", mime)
-            .header("Content-Range", &content_range)
-            .send(&buf[..filled])
-            .map_err(|e| format!("Chunk upload failed at byte {offset}: {e}"))?;
-
-        let status = put_resp.status().as_u16();
-        offset += filled as u64;
-        let elapsed = started.elapsed().as_secs_f64().max(0.05);
-        let speed_bps = offset as f64 / elapsed;
-
-        if status == 308 {
-            on_progress(UploadProgress {
-                bytes_sent: offset,
-                total_bytes,
-                speed_bps,
-                stage: format!(
-                    "Uploading video ({:.0}%)...",
-                    (offset as f64 / total_bytes as f64) * 100.0
-                ),
-            });
-            continue;
-        } else if (200..300).contains(&status) {
-            let body = put_resp.body_mut().read_to_string().unwrap_or_default();
-            let v: Value = serde_json::from_str(&body)
-                .map_err(|e| format!("Upload finished but YouTube JSON was unreadable: {e}"))?;
-            video_id = v.get("id").and_then(|x| x.as_str()).map(|s| s.to_string());
-            on_progress(UploadProgress {
-                bytes_sent: total_bytes,
-                total_bytes,
-                speed_bps,
-                stage: "Video uploaded! Finishing up...".to_string(),
-            });
-            break;
-        } else {
-            let body = put_resp.body_mut().read_to_string().unwrap_or_default();
-            return Err(format!(
-                "YouTube chunk upload error (HTTP {status}): {}",
-                extract_google_error(&body)
-            ));
-        }
-    }
-
-    let video_id = video_id.ok_or_else(|| {
-        "Upload reached end of file without receiving a YouTube video ID.".to_string()
-    })?;
 
     // Optional custom thumbnail upload
     let mut thumbnail_uploaded = false;
@@ -869,6 +823,137 @@ pub fn upload_video_resumable(
     })
 }
 
+/// Maximum consecutive 308 responses that make no forward progress before giving up.
+const MAX_STALLED_CHUNK_RESPONSES: u32 = 5;
+
+/// Upload `video_path` in `chunk_bytes` chunks to a resumable session URL and
+/// return the new video ID from the final 200/201 JSON response.
+#[allow(clippy::too_many_arguments)]
+fn upload_chunks(
+    chunk_agent: &ureq::Agent,
+    upload_url: &str,
+    mime: &str,
+    video_path: &Path,
+    total_bytes: u64,
+    chunk_bytes: usize,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(UploadProgress),
+) -> Result<String, String> {
+    use std::io::{Seek, SeekFrom};
+
+    let mut file = File::open(video_path)
+        .map_err(|e| format!("Could not open video file for upload: {e}"))?;
+    let mut buf = vec![0u8; chunk_bytes.max(1)];
+    let mut offset: u64 = 0;
+    let mut stalled: u32 = 0;
+    let started = Instant::now();
+
+    while offset < total_bytes {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Upload cancelled.".to_string());
+        }
+
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|e| format!("Failed seeking video file: {e}"))?;
+        let want = (chunk_bytes as u64).min(total_bytes - offset) as usize;
+        let mut filled = 0usize;
+        while filled < want {
+            let n = file
+                .read(&mut buf[filled..want])
+                .map_err(|e| format!("Failed reading video file: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        if filled == 0 {
+            return Err("Video file ended before the expected size while uploading.".to_string());
+        }
+
+        let end_inclusive = offset + filled as u64 - 1;
+        let content_range = format_content_range(offset, end_inclusive, total_bytes);
+
+        let mut put_resp = chunk_agent
+            .put(upload_url)
+            .header("Content-Type", mime)
+            .header("Content-Range", &content_range)
+            .send(&buf[..filled])
+            .map_err(|e| format!("Chunk upload failed at byte {offset}: {e}"))?;
+
+        let status = put_resp.status().as_u16();
+        let sent_end = offset + filled as u64;
+        let elapsed = started.elapsed().as_secs_f64().max(0.05);
+
+        if status == 308 {
+            // Resume Incomplete: trust the server's Range header for how much it stored.
+            // Per Google's protocol, a 308 without a Range header means nothing was stored yet.
+            let next = match put_resp
+                .headers()
+                .get("range")
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_resume_range_next_offset)
+            {
+                Some(n) => n.min(total_bytes),
+                None => {
+                    if put_resp.headers().get("range").is_some() {
+                        sent_end
+                    } else {
+                        offset
+                    }
+                }
+            };
+            if next <= offset {
+                stalled += 1;
+                if stalled > MAX_STALLED_CHUNK_RESPONSES {
+                    return Err(format!(
+                        "YouTube upload stalled at byte {offset}: the server kept reporting no progress."
+                    ));
+                }
+            } else {
+                stalled = 0;
+            }
+            offset = next;
+            on_progress(UploadProgress {
+                bytes_sent: offset,
+                total_bytes,
+                speed_bps: offset as f64 / elapsed,
+                stage: format!(
+                    "Uploading video ({:.0}%)...",
+                    (offset as f64 / total_bytes as f64) * 100.0
+                ),
+            });
+            continue;
+        } else if (200..300).contains(&status) {
+            let body = put_resp.body_mut().read_to_string().unwrap_or_default();
+            let v: Value = serde_json::from_str(&body)
+                .map_err(|e| format!("Upload finished but YouTube JSON was unreadable: {e}"))?;
+            let id = v
+                .get("id")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .ok_or_else(|| {
+                    "Upload finished but YouTube did not return a video ID.".to_string()
+                })?;
+            on_progress(UploadProgress {
+                bytes_sent: total_bytes,
+                total_bytes,
+                speed_bps: sent_end as f64 / elapsed,
+                stage: "Video uploaded! Finishing up...".to_string(),
+            });
+            return Ok(id);
+        } else {
+            let body = put_resp.body_mut().read_to_string().unwrap_or_default();
+            return Err(format!(
+                "YouTube chunk upload error (HTTP {status}): {}",
+                extract_google_error(&body)
+            ));
+        }
+    }
+
+    Err("Upload reached end of file without receiving a YouTube video ID.".to_string())
+}
+
 fn upload_thumbnail(access_token: &str, video_id: &str, thumb_path: &Path) -> Result<(), String> {
     let bytes = std::fs::read(thumb_path)
         .map_err(|e| format!("Could not read thumbnail file: {e}"))?;
@@ -888,4 +973,200 @@ fn upload_thumbnail(access_token: &str, video_id: &str, thumb_path: &Path) -> Re
         ));
     }
     Ok(())
+}
+
+
+#[cfg(test)]
+mod resumable_upload_tests {
+    use super::*;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::mpsc;
+    use std::thread;
+
+    fn read_request(stream: &mut TcpStream) -> Option<(String, Vec<u8>)> {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 8192];
+        let header_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            match stream.read(&mut tmp) {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            }
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let content_length = headers
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        let body_start = header_end + 4;
+        while buf.len() < body_start + content_length {
+            match stream.read(&mut tmp) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            }
+        }
+        Some((headers, buf[body_start..].to_vec()))
+    }
+
+    fn temp_video(name: &str, len: usize) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "clipfarm_308_{name}_{}_{}.mp4",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, data).unwrap();
+        path
+    }
+
+    #[test]
+    fn parse_resume_range_header() {
+        assert_eq!(parse_resume_range_next_offset("bytes=0-8388607"), Some(8388608));
+        assert_eq!(parse_resume_range_next_offset(" bytes=0-41 "), Some(42));
+        assert_eq!(parse_resume_range_next_offset("bytes=0-"), None);
+        assert_eq!(parse_resume_range_next_offset("garbage"), None);
+    }
+
+    /// Multi-chunk upload against a local mock that answers chunk 1 with
+    /// "308 Resume Incomplete" and NO Location header, then chunk 2 with 200 + JSON id.
+    #[test]
+    fn chunked_upload_handles_308_resume_incomplete_without_location() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let (tx, rx) = mpsc::channel::<Vec<String>>();
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut ranges = Vec::new();
+            let mut conn: Option<TcpStream> = None;
+            while ranges.len() < 2 && Instant::now() < deadline {
+                if conn.is_none() {
+                    match listener.accept() {
+                        Ok((s, _)) => {
+                            s.set_nonblocking(false).unwrap();
+                            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                            let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+                            conn = Some(s);
+                        }
+                        Err(_) => {
+                            thread::sleep(Duration::from_millis(10));
+                            continue;
+                        }
+                    }
+                }
+                let stream = conn.as_mut().unwrap();
+                let Some((headers, _body)) = read_request(stream) else {
+                    conn = None;
+                    continue;
+                };
+                let range = headers
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("content-range")
+                            .then(|| v.trim().to_string())
+                    })
+                    .unwrap_or_default();
+                ranges.push(range);
+                let response = if ranges.len() == 1 {
+                    "HTTP/1.1 308 Resume Incomplete\r\nRange: bytes=0-59\r\nContent-Length: 0\r\n\r\n"
+                        .to_string()
+                } else {
+                    let body = "{\"id\":\"mock_video_123\"}";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                let wrote = stream.write_all(response.as_bytes()).is_ok();
+                let _ = stream.flush();
+                if !wrote {
+                    conn = None;
+                }
+            }
+            let _ = tx.send(ranges);
+        });
+
+        let path = temp_video("ok", 100);
+        let cancel = AtomicBool::new(false);
+        let agent = http_agent(10);
+        let url = format!("http://{addr}/upload-session");
+        let result = upload_chunks(
+            &agent,
+            &url,
+            "video/mp4",
+            &path,
+            100,
+            60,
+            &cancel,
+            &mut |_| {},
+        );
+        let _ = server.join();
+        let _ = std::fs::remove_file(&path);
+        let ranges = rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
+
+        assert_eq!(result, Ok("mock_video_123".to_string()));
+        assert_eq!(ranges, vec!["bytes 0-59/100".to_string(), "bytes 60-99/100".to_string()]);
+    }
+
+    /// A default ureq agent really does choke on a 308 without Location, which is
+    /// the bug this guards against; our configured agent must not.
+    #[test]
+    fn default_agent_rejects_308_without_location_but_ours_does_not() {
+        for (configured, expect_ok) in [(false, false), (true, true)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = thread::spawn(move || {
+                listener.set_nonblocking(true).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while Instant::now() < deadline {
+                    match listener.accept() {
+                        Ok((mut s, _)) => {
+                            s.set_nonblocking(false).unwrap();
+                            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                            let _ = read_request(&mut s);
+                            let _ = s.write_all(
+                                b"HTTP/1.1 308 Resume Incomplete\r\nRange: bytes=0-3\r\nContent-Length: 0\r\n\r\n",
+                            );
+                            let _ = s.flush();
+                            return;
+                        }
+                        Err(_) => thread::sleep(Duration::from_millis(10)),
+                    }
+                }
+            });
+            let agent: ureq::Agent = if configured {
+                http_agent(5)
+            } else {
+                ureq::Agent::config_builder()
+                    .timeout_global(Some(Duration::from_secs(5)))
+                    .http_status_as_error(false)
+                    .build()
+                    .into()
+            };
+            let res = agent.put(&format!("http://{addr}/s")).send(&b"abcd"[..]);
+            let _ = server.join();
+            if expect_ok {
+                let resp = res.expect("configured agent should return the 308 response");
+                assert_eq!(resp.status().as_u16(), 308);
+            } else {
+                let err = res.expect_err("default agent should fail on 308 without Location");
+                assert!(
+                    err.to_string().contains("location"),
+                    "unexpected error: {err}"
+                );
+            }
+        }
+    }
 }

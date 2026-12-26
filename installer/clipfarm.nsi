@@ -20,7 +20,7 @@ ManifestDPIAware true
   !define OUTFILE "..\..\clipfarm-release\ClipFarm-Setup.exe"
 !endif
 !ifndef APPVERSION
-  !define APPVERSION "0.2.1"
+  !define APPVERSION "0.2.2"
 !endif
 
 !define APPNAME "ClipFarm"
