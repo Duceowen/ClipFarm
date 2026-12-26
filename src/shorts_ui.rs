@@ -5,7 +5,7 @@ use crate::ffmpeg::{
     probe_video, reveal_file_in_explorer, EncoderKind, Tools, VideoInfo,
 };
 use crate::library::{fmt_dur, fmt_ts};
-use crate::music::scan_library;
+use crate::music::{scan_library, PreviewPlayer};
 use crate::preview_player::{PreviewFraming, VideoPreviewPlayer};
 use crate::shorts::{
     ai_pick_moments, apply_ai_picks, apply_order, export_short, fit_to_budget, included_total,
@@ -13,8 +13,8 @@ use crate::shorts::{
     ShortSegment, ShortsAiOutcome, DEFAULT_MAX_SECS,
 };
 use crate::theme::{
-    banner_frame, card_frame, pill, primary_cta, row_frame, step_header, ACCENT, COLOR_AI,
-    COLOR_ERR, COLOR_INFO, COLOR_OK, COLOR_WARN, TEXT_MAIN, TEXT_MUTED,
+    banner_frame, card_frame, pill, primary_cta, row_frame, step_header, studio_progress_bar,
+    ACCENT, COLOR_AI, COLOR_ERR, COLOR_INFO, COLOR_OK, COLOR_WARN, TEXT_MAIN, TEXT_MUTED,
 };
 use eframe::egui::{self, Color32, RichText, Vec2};
 use std::path::PathBuf;
@@ -37,7 +37,11 @@ pub enum ShortsAction {
         path: PathBuf,
         music_credit: Option<String>,
     },
-    Saved(PathBuf),
+    Saved {
+        path: PathBuf,
+        music_credit: Option<String>,
+    },
+    FindMusic,
 }
 
 pub struct ShortsUi {
@@ -57,7 +61,9 @@ pub struct ShortsUi {
     pan: f32,
     transition: TransitionPreset,
     keep_game_audio: bool,
+    auto_muted_compiled_hint: bool,
     music_path: Option<PathBuf>,
+    music_preview: PreviewPlayer,
     music_tracks: Vec<(PathBuf, String)>,
     music_dir_loaded: Option<PathBuf>,
     music_dir_mtime: Option<std::time::SystemTime>,
@@ -97,7 +103,9 @@ impl ShortsUi {
             pan: 0.0,
             transition: TransitionPreset::InstantCut,
             keep_game_audio: true,
+            auto_muted_compiled_hint: false,
             music_path: None,
+            music_preview: PreviewPlayer::new(),
             music_tracks: Vec::new(),
             music_dir_loaded: None,
             music_dir_mtime: None,
@@ -124,10 +132,30 @@ impl ShortsUi {
 
     pub fn stop_preview(&mut self) {
         self.player.stop();
+        self.music_preview.stop();
     }
 
     pub fn load_and_scan(&mut self, path: PathBuf) {
         self.pending_load = Some(path);
+    }
+
+    /// Select a music track from Music Library (or Stitcher) and refresh the Shorts dropdown.
+    pub fn set_music(&mut self, path: PathBuf, music_dir: &std::path::Path) {
+        self.music_preview.stop();
+        self.music_path = Some(path);
+        self.refresh_music_tracks(music_dir, true);
+    }
+
+    /// True if `path` lives inside the compiled videos folder (`_compiled` or `output_dir`).
+    pub fn is_compiled_video_path(path: &std::path::Path, output_dir: &std::path::Path) -> bool {
+        if path.starts_with(output_dir) {
+            return true;
+        }
+        path.components().any(|c| {
+            c.as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case("_compiled")
+        })
     }
 
     fn current_preview_framing(&self) -> PreviewFraming {
@@ -137,7 +165,17 @@ impl ShortsUi {
         }
     }
 
-    fn set_source(&mut self, path: PathBuf, tools: &Tools, volume: u8, muted: bool) {
+    fn set_source(
+        &mut self,
+        path: PathBuf,
+        output_dir: &std::path::Path,
+        tools: &Tools,
+        volume: u8,
+        muted: bool,
+    ) {
+        let compiled = Self::is_compiled_video_path(&path, output_dir);
+        self.keep_game_audio = !compiled;
+        self.auto_muted_compiled_hint = compiled;
         self.scan_cancel.store(true, Ordering::Relaxed);
         self.ai_cancel.store(true, Ordering::Relaxed);
         self.player.stop();
@@ -233,7 +271,16 @@ impl ShortsUi {
                             self.export_status = format!("Saved in {secs:.1}s");
                             self.last_saved = Some(p.clone());
                             self.export_error = None;
-                            actions.push(ShortsAction::Saved(p));
+                            let credit = self
+                                .music_path
+                                .as_ref()
+                                .and_then(|mp| crate::music::read_sidecar(mp))
+                                .map(|m| m.attribution)
+                                .filter(|s| !s.trim().is_empty());
+                            actions.push(ShortsAction::Saved {
+                                path: p,
+                                music_credit: credit,
+                            });
                         }
                         Err(e) => {
                             if e == "Cancelled." {
@@ -404,7 +451,7 @@ impl ShortsUi {
         let mut actions = self.poll(tools, volume, muted);
 
         if let Some(p) = self.pending_load.take() {
-            self.set_source(p, tools, volume, muted);
+            self.set_source(p, &config.output_dir, tools, volume, muted);
             self.start_scan(tools);
         }
 
@@ -418,6 +465,10 @@ impl ShortsUi {
             .resizable(false)
             .exact_width(316.0)
             .show_inside(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("shorts_preview_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
                 card_frame().show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Live 9:16 Preview").size(14.0).strong().color(TEXT_MAIN));
@@ -440,6 +491,7 @@ impl ShortsUi {
                             .color(TEXT_MUTED),
                     );
                 });
+                });
             });
 
         // Main central workflow with clear numbered step cards
@@ -447,6 +499,7 @@ impl ShortsUi {
             .frame(egui::Frame::NONE)
             .show_inside(ui, |ui| {
                 egui::ScrollArea::vertical()
+                    .id_salt("shorts_main_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
             // STEP 1: Source Video
@@ -469,13 +522,12 @@ impl ShortsUi {
                             .add_filter("Video", &["mp4", "mkv", "mov", "webm"])
                             .pick_file()
                         {
-                            self.set_source(p, tools, volume, muted);
+                            self.set_source(p, &config.output_dir, tools, volume, muted);
                             self.start_scan(tools);
                         }
                     }
                     if self.source.is_some() {
                         if self.scanning {
-                            ui.spinner();
                             if ui.button("Cancel Scan").clicked() {
                                 self.scan_cancel.store(true, Ordering::Relaxed);
                             }
@@ -494,7 +546,20 @@ impl ShortsUi {
                         }
                     }
                 });
-                if !self.scan_note.is_empty() {
+                if self.scanning {
+                    ui.add_space(6.0);
+                    studio_progress_bar(
+                        ui,
+                        "shorts_scan_progress",
+                        None,
+                        if self.scan_note.is_empty() {
+                            "Scanning audio peaks & visual action..."
+                        } else {
+                            &self.scan_note
+                        },
+                        "Scanning",
+                    );
+                } else if !self.scan_note.is_empty() {
                     ui.add_space(4.0);
                     ui.label(RichText::new(&self.scan_note).size(11.5).color(TEXT_MUTED));
                 }
@@ -570,9 +635,6 @@ impl ShortsUi {
                     ui.horizontal_wrapped(|ui| {
                         pill(ui, "LOCAL AI", COLOR_AI);
                         if self.ai_busy {
-                            ui.spinner();
-                            let secs = self.ai_started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-                            ui.label(RichText::new(format!("Analyzing highlights... ({secs}s)")).color(COLOR_AI));
                             if ui.button("Cancel AI").clicked() {
                                 self.ai_cancel.store(true, Ordering::Relaxed);
                             }
@@ -587,6 +649,17 @@ impl ShortsUi {
                             self.start_ai(tools, config, ai_model);
                         }
                     });
+                    if self.ai_busy {
+                        ui.add_space(4.0);
+                        let secs = self.ai_started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+                        studio_progress_bar(
+                            ui,
+                            "shorts_ai_progress",
+                            None,
+                            "AI analyzing highlight frames for best hook & finale...",
+                            &format!("{secs}s"),
+                        );
+                    }
                     if !self.ai_status.is_empty() {
                         ui.add_space(4.0);
                         banner_frame(if self.ai_err { COLOR_ERR } else { COLOR_OK }).show(ui, |ui| {
@@ -805,8 +878,23 @@ impl ShortsUi {
                                 ui.selectable_value(&mut self.transition, p, p.label());
                             }
                         });
-                    ui.checkbox(&mut self.keep_game_audio, "Keep game audio");
-                    ui.label("Music:");
+                    if ui.checkbox(&mut self.keep_game_audio, "Keep game audio").changed() {
+                        if self.keep_game_audio {
+                            self.auto_muted_compiled_hint = false;
+                        }
+                    }
+                    if !self.keep_game_audio && self.auto_muted_compiled_hint {
+                        ui.label(
+                            RichText::new("Off by default for compiled videos so baked-in music doesn't get chopped up — pick a clean track below.")
+                                .size(11.0)
+                                .color(TEXT_MUTED),
+                        );
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Music:").strong());
                     let cur = self
                         .music_path
                         .as_ref()
@@ -815,17 +903,45 @@ impl ShortsUi {
                         .unwrap_or("None");
                     egui::ComboBox::from_id_salt("shorts_music")
                         .selected_text(cur)
-                        .width(190.0)
+                        .width(200.0)
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut self.music_path, None, "None");
                             for (p, name) in &self.music_tracks {
                                 ui.selectable_value(&mut self.music_path, Some(p.clone()), name);
                             }
                         });
+                    if let Some(ref mp) = self.music_path.clone() {
+                        let key = mp.to_string_lossy().to_string();
+                        let playing = self.music_preview.playing().as_deref() == Some(key.as_str());
+                        if ui.button(if playing { "Stop Preview" } else { "Preview" }).clicked() {
+                            if playing {
+                                self.music_preview.stop();
+                            } else if let Some(fp) = tools.ffplay.as_deref() {
+                                let eff = if muted { 0 } else { volume };
+                                if let Err(e) = self.music_preview.play_with_volume(fp, &key, eff, 0.0) {
+                                    actions.push(ShortsAction::Status(format!("Preview failed: {e}"), true));
+                                }
+                            } else {
+                                actions.push(ShortsAction::Status("ffplay not found for music preview.".to_string(), true));
+                            }
+                        }
+                    }
+                    let find_btn = egui::Button::new(
+                        RichText::new("Find Music ->").strong().color(ACCENT),
+                    );
                     if ui
-                        .button("Browse Music...")
+                        .add(find_btn)
+                        .on_hover_text("Open Music Library to search, preview, and pick a track for this Short")
+                        .clicked()
+                    {
+                        self.music_preview.stop();
+                        actions.push(ShortsAction::FindMusic);
+                    }
+                    if ui
+                        .button("Browse...")
                         .on_hover_text("Pick any audio file from your computer")
                         .clicked()
+                        && !cfg!(test)
                     {
                         let mut dlg = rfd::FileDialog::new()
                             .set_title("Choose background music for this Short")
@@ -847,6 +963,7 @@ impl ShortsUi {
                     if self.music_path.is_some()
                         && ui.small_button("Clear").on_hover_text("Remove the selected music").clicked()
                     {
+                        self.music_preview.stop();
                         self.music_path = None;
                     }
                 });
@@ -877,9 +994,20 @@ impl ShortsUi {
                 });
 
                 if self.exporting || self.export_progress > 0.0 {
-                    ui.add_space(4.0);
-                    ui.add(egui::ProgressBar::new(self.export_progress).show_percentage());
-                    ui.label(RichText::new(&self.export_status).size(11.5).color(TEXT_MUTED));
+                    ui.add_space(6.0);
+                    let pct = (self.export_progress.clamp(0.0, 1.0) * 100.0).round() as u32;
+                    let stage = if self.export_status.is_empty() {
+                        "Exporting YouTube Short (1080x1920)..."
+                    } else {
+                        &self.export_status
+                    };
+                    studio_progress_bar(
+                        ui,
+                        "shorts_export_progress",
+                        Some(self.export_progress),
+                        stage,
+                        &format!("{pct}%"),
+                    );
                 }
                 if let Some(e) = &self.export_error {
                     ui.label(RichText::new(e).color(COLOR_ERR));

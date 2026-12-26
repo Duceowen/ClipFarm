@@ -187,3 +187,127 @@ pub fn nav_tab(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response
     };
     ui.add(btn)
 }
+
+/// Format an ETA in seconds into a crisp human string (e.g. "12s", "2m 15s").
+pub fn format_eta(secs: f64) -> String {
+    if !secs.is_finite() || secs <= 0.0 {
+        return String::new();
+    }
+    let s = secs.round() as u64;
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3600 {
+        format!("{}m {:02}s", s / 60, s % 60)
+    } else {
+        format!("{}h {:02}m", s / 3600, (s % 3600) / 60)
+    }
+}
+
+/// Cohesive studio-grade progress bar used across all ClipFarm tasks.
+/// - `fraction = Some(0.0..=1.0)`: smooth animated orange-to-amber pill bar.
+/// - `fraction = None`: indeterminate sliding shimmer pill (for scanning / AI / searching).
+pub fn studio_progress_bar(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    fraction: Option<f32>,
+    stage_label: &str,
+    detail_right: &str,
+) {
+    let track_bg = Color32::from_rgb(27, 34, 48);      // #1B2230
+    let track_border = Color32::from_rgb(44, 54, 74);  // #2C364A
+    let fill_hi = Color32::from_rgb(255, 155, 66);     // #FF9B42
+    let fill_gloss = Color32::from_rgba_unmultiplied(255, 224, 185, 72);
+
+    ui.vertical(|ui| {
+        if !stage_label.is_empty() || !detail_right.is_empty() {
+            ui.horizontal(|ui| {
+                if !stage_label.is_empty() {
+                    ui.label(RichText::new(stage_label).size(12.0).strong().color(TEXT_MAIN));
+                }
+                if !detail_right.is_empty() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(detail_right)
+                                .size(11.5)
+                                .monospace()
+                                .color(if fraction.is_some() { ACCENT_HOVER } else { TEXT_MUTED }),
+                        );
+                    });
+                }
+            });
+            ui.add_space(3.0);
+        }
+
+        let bar_height = 10.0;
+        let desired_w = ui.available_width().max(80.0);
+        let (rect, _resp) =
+            ui.allocate_exact_size(Vec2::new(desired_w, bar_height), egui::Sense::hover());
+        let painter = ui.painter();
+        let radius = CornerRadius::same(5);
+
+        // Track background + subtle border
+        painter.rect(rect, radius, track_bg, Stroke::new(1.0, track_border), egui::StrokeKind::Inside);
+
+        let inner = rect.shrink(1.0);
+        let inner_radius = CornerRadius::same(4);
+
+        match fraction {
+            Some(raw_frac) => {
+                let target = raw_frac.clamp(0.0, 1.0);
+                let anim_id = ui.make_persistent_id(id_salt);
+                let shown = ui.ctx().animate_value_with_time(anim_id, target, 0.12);
+                if (shown - target).abs() > 0.002 {
+                    ui.ctx().request_repaint();
+                }
+                let fill_w = (inner.width() * shown).max(if shown > 0.005 { 8.0 } else { 0.0 });
+                if fill_w > 0.0 {
+                    let fill_rect = egui::Rect::from_min_size(
+                        inner.min,
+                        Vec2::new(fill_w.min(inner.width()), inner.height()),
+                    );
+                    painter.rect_filled(fill_rect, inner_radius, ACCENT);
+                    // Subtle warm amber right-half highlight + top gloss for studio polish
+                    if fill_rect.width() > 14.0 {
+                        let amber_rect = egui::Rect::from_min_max(
+                            egui::pos2(fill_rect.center().x, fill_rect.min.y),
+                            fill_rect.max,
+                        );
+                        painter.rect_filled(amber_rect, inner_radius, fill_hi);
+                    }
+                    let gloss_rect = egui::Rect::from_min_size(
+                        egui::pos2(fill_rect.min.x + 2.0, fill_rect.min.y + 1.0),
+                        Vec2::new((fill_rect.width() - 4.0).max(0.0), 2.0),
+                    );
+                    if gloss_rect.width() > 2.0 {
+                        painter.rect_filled(gloss_rect, CornerRadius::same(1), fill_gloss);
+                    }
+                }
+            }
+            None => {
+                let t = ui.input(|i| i.time);
+                ui.ctx().request_repaint();
+                let pill_w = (inner.width() * 0.28).clamp(36.0, 160.0);
+                // Smooth ping-pong or continuous wrap sweep
+                let phase = ((t * 0.85) % 1.0) as f32;
+                let travel = inner.width() + pill_w;
+                let x0 = (inner.min.x - pill_w) + travel * phase;
+                let clamped_x0 = x0.max(inner.min.x);
+                let clamped_x1 = (x0 + pill_w).min(inner.max.x);
+                if clamped_x1 > clamped_x0 + 2.0 {
+                    let pill_rect = egui::Rect::from_min_max(
+                        egui::pos2(clamped_x0, inner.min.y),
+                        egui::pos2(clamped_x1, inner.max.y),
+                    );
+                    painter.rect_filled(pill_rect, inner_radius, fill_hi);
+                    let gloss_rect = egui::Rect::from_min_size(
+                        egui::pos2(pill_rect.min.x + 2.0, pill_rect.min.y + 1.0),
+                        Vec2::new((pill_rect.width() - 4.0).max(0.0), 2.0),
+                    );
+                    if gloss_rect.width() > 2.0 {
+                        painter.rect_filled(gloss_rect, CornerRadius::same(1), fill_gloss);
+                    }
+                }
+            }
+        }
+    });
+}

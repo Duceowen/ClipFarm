@@ -18,8 +18,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use crate::theme::{
-    card_frame, pill, row_frame, ACCENT, COLOR_AI, COLOR_ERR, COLOR_INFO, COLOR_OK, COLOR_WARN,
-    TEXT_MAIN, TEXT_MUTED,
+    banner_frame, card_frame, pill, row_frame, studio_progress_bar, ACCENT, COLOR_AI, COLOR_ERR,
+    COLOR_INFO, COLOR_OK, COLOR_WARN, TEXT_MAIN, TEXT_MUTED,
 };
 
 pub enum MusicEvent {
@@ -50,10 +50,19 @@ pub enum MusicEvent {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MusicPickTarget {
+    Stitcher,
+    Shorts,
+}
+
 pub enum MusicAction {
     UseInStitcher {
         path: PathBuf,
         analysis: Option<BeatAnalysis>,
+    },
+    UseInShort {
+        path: PathBuf,
     },
     Status(String, bool),
 }
@@ -91,6 +100,8 @@ pub struct MusicUi {
     rx: Receiver<MusicEvent>,
     beat_times: std::collections::HashMap<PathBuf, Vec<f64>>,
     last_query: String,
+    pub pick_target: Option<MusicPickTarget>,
+    last_downloaded: Option<(PathBuf, String)>,
 }
 
 impl MusicUi {
@@ -127,6 +138,8 @@ impl MusicUi {
             rx,
             beat_times: std::collections::HashMap::new(),
             last_query: String::new(),
+            pick_target: None,
+            last_downloaded: None,
         }
     }
 
@@ -362,6 +375,7 @@ impl MusicUi {
                     self.downloading = None;
                     match result {
                         Ok(p) => {
+                            self.last_downloaded = Some((p.clone(), title.clone()));
                             actions.push(MusicAction::Status(
                                 format!(
                                     "Downloaded \"{}\" to {}",
@@ -420,6 +434,77 @@ impl MusicUi {
         let mut config_changed = false;
         if self.library_dir_scanned.as_deref() != Some(music_dir) {
             self.refresh_library(music_dir, ffprobe.clone(), ffmpeg.clone());
+        }
+
+
+
+        let playing = self.preview.playing();
+        let mut preview_toggle: Option<(String, String)> = None;
+        let mut download_track_req: Option<OnlineTrack> = None;
+        let mut copy_text: Option<String> = None;
+        let mut delete_req: Option<PathBuf> = None;
+        let mut reveal_req: Option<PathBuf> = None;
+        let mut use_req: Option<PathBuf> = None;
+        let mut use_short_req: Option<PathBuf> = None;
+
+        egui::ScrollArea::vertical()
+            .id_salt("music_tab_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+        if let Some(target) = self.pick_target {
+            let (badge, msg) = match target {
+                MusicPickTarget::Stitcher => (
+                    "CLIP STITCHER",
+                    "Picking music for Clip Stitcher — click 'Use in Stitcher' on any downloaded track below (or download a new one).",
+                ),
+                MusicPickTarget::Shorts => (
+                    "SHORTS REMIX",
+                    "Picking music for Shorts Remix — click 'Use in Short' on any downloaded track below (or download a new one).",
+                ),
+            };
+            banner_frame(ACCENT).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    pill(ui, badge, ACCENT);
+                    ui.label(RichText::new(msg).size(12.0).color(TEXT_MAIN));
+                    if ui.small_button("Dismiss").clicked() {
+                        self.pick_target = None;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+        }
+
+        if let Some((dl_path, dl_title)) = self.last_downloaded.clone() {
+            banner_frame(COLOR_OK).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    pill(ui, "DOWNLOADED", COLOR_OK);
+                    ui.label(RichText::new(&dl_title).strong().color(TEXT_MAIN));
+                    let stitch_hl = self.pick_target != Some(MusicPickTarget::Shorts);
+                    let short_hl = self.pick_target == Some(MusicPickTarget::Shorts);
+                    let b_stitch = if stitch_hl {
+                        egui::Button::new(RichText::new("Use in Stitcher").strong().color(Color32::BLACK)).fill(ACCENT)
+                    } else {
+                        egui::Button::new("Use in Stitcher")
+                    };
+                    if ui.add(b_stitch).clicked() {
+                        use_req = Some(dl_path.clone());
+                        self.last_downloaded = None;
+                    }
+                    let b_short = if short_hl {
+                        egui::Button::new(RichText::new("Use in Short").strong().color(Color32::BLACK)).fill(ACCENT)
+                    } else {
+                        egui::Button::new("Use in Short")
+                    };
+                    if ui.add(b_short).clicked() {
+                        use_short_req = Some(dl_path.clone());
+                        self.last_downloaded = None;
+                    }
+                    if ui.small_button("Dismiss").clicked() {
+                        self.last_downloaded = None;
+                    }
+                });
+            });
+            ui.add_space(6.0);
         }
 
         // Top header + Preview Volume bar
@@ -530,10 +615,14 @@ impl MusicUi {
             ui.label(RichText::new(&self.search_notes).size(11.0).color(TEXT_MUTED));
         }
         if self.searching {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(RichText::new("Loading a big pool of tracks from the web...").color(TEXT_MUTED));
-            });
+            ui.add_space(4.0);
+            studio_progress_bar(
+                ui,
+                "music_search_progress",
+                None,
+                "Searching copyright-free music libraries...",
+                "Working",
+            );
         }
 
         // ---------------- Live filter bar (instant, client-side) ----------------
@@ -643,7 +732,18 @@ impl MusicUi {
             );
         }
         if self.downloading.is_some() {
-            ui.add(egui::ProgressBar::new(self.download_progress).show_percentage());
+            ui.add_space(4.0);
+            let frac = (self.download_progress > 0.0).then_some(self.download_progress);
+            let right = frac
+                .map(|f| format!("{:.0}%", f * 100.0))
+                .unwrap_or_else(|| "Downloading".to_string());
+            studio_progress_bar(
+                ui,
+                "music_download_progress",
+                frac,
+                "Downloading track to Music Library...",
+                &right,
+            );
         }
 
         let playing = self.preview.playing();
@@ -778,7 +878,6 @@ impl MusicUi {
             }
         });
 
-        let mut use_req: Option<PathBuf> = None;
         let mut delete_req: Option<PathBuf> = None;
         let mut reveal_req: Option<PathBuf> = None;
         egui::ScrollArea::vertical()
@@ -794,9 +893,23 @@ impl MusicUi {
                         if ui.button(if is_playing { "Stop" } else { "Play" }).clicked() {
                             preview_toggle = Some((key.clone(), t.file_name.clone()));
                         }
-                        let use_btn = egui::Button::new(RichText::new("Use in Stitcher").strong().color(Color32::BLACK)).fill(ACCENT);
+                        let stitch_primary = self.pick_target != Some(MusicPickTarget::Shorts);
+                        let short_primary = self.pick_target == Some(MusicPickTarget::Shorts);
+                        let use_btn = if stitch_primary {
+                            egui::Button::new(RichText::new("Use in Stitcher").strong().color(Color32::BLACK)).fill(ACCENT)
+                        } else {
+                            egui::Button::new("Use in Stitcher")
+                        };
                         if ui.add(use_btn).clicked() {
                             use_req = Some(t.path.clone());
+                        }
+                        let short_btn = if short_primary {
+                            egui::Button::new(RichText::new("Use in Short").strong().color(Color32::BLACK)).fill(ACCENT)
+                        } else {
+                            egui::Button::new("Use in Short")
+                        };
+                        if ui.add(short_btn).clicked() {
+                            use_short_req = Some(t.path.clone());
                         }
                         if let Some(meta) = &t.meta {
                             if license_needs_credit(&meta.license) && ui.button("Copy Credit").clicked() {
@@ -848,6 +961,8 @@ impl MusicUi {
                 }
             });
 
+            }); // end music_tab_scroll
+
         if let Some((target, label)) = preview_toggle {
             if playing.as_deref() == Some(target.as_str()) {
                 self.preview.stop();
@@ -890,6 +1005,7 @@ impl MusicUi {
             }
         }
         if let Some(p) = use_req {
+            self.pick_target = None;
             self.preview.stop();
             let analysis = self.beat_times.get(&p).map(|beats| {
                 let bpm = self
@@ -911,6 +1027,11 @@ impl MusicUi {
                 }
             });
             actions.push(MusicAction::UseInStitcher { path: p, analysis });
+        }
+        if let Some(p) = use_short_req {
+            self.pick_target = None;
+            self.preview.stop();
+            actions.push(MusicAction::UseInShort { path: p });
         }
         (actions, config_changed)
     }

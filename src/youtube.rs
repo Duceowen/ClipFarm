@@ -53,6 +53,19 @@ pub const YOUTUBE_PRIVACIES: &[(&str, &str)] = &[
     ("public", "Public"),
 ];
 
+pub const POPULAR_GAME_PRESETS: &[&str] = &[
+    "Minecraft",
+    "Valorant",
+    "Counter-Strike 2",
+    "Apex Legends",
+    "Fortnite",
+    "Call of Duty",
+    "Elden Ring",
+    "Helldivers 2",
+    "League of Legends",
+    "Rocket League",
+];
+
 #[derive(Debug, Clone, Default)]
 pub struct UploadMetadata {
     pub title: String,
@@ -83,7 +96,16 @@ pub struct UploadProgress {
     pub bytes_sent: u64,
     pub total_bytes: u64,
     pub speed_bps: f64,
+    pub fraction: f32,
+    pub eta_secs: Option<f64>,
     pub stage: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SeoSuggestion {
+    pub titles: Vec<String>,
+    pub tags_csv: String,
+    pub used_ai: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -732,6 +754,8 @@ pub fn upload_video_resumable(
         bytes_sent: 0,
         total_bytes,
         speed_bps: 0.0,
+        fraction: 0.01,
+        eta_secs: None,
         stage: "Refreshing Google access token...".to_string(),
     });
     let access_token = refresh_access_token(client_id, client_secret, refresh_token)?;
@@ -744,6 +768,8 @@ pub fn upload_video_resumable(
         bytes_sent: 0,
         total_bytes,
         speed_bps: 0.0,
+        fraction: 0.02,
+        eta_secs: None,
         stage: "Starting YouTube resumable upload session...".to_string(),
     });
 
@@ -804,6 +830,8 @@ pub fn upload_video_resumable(
                 bytes_sent: total_bytes,
                 total_bytes,
                 speed_bps: 0.0,
+                fraction: 0.99,
+                eta_secs: Some(1.0),
                 stage: "Uploading custom thumbnail...".to_string(),
             });
             match upload_thumbnail(&access_token, &video_id, tp) {
@@ -812,6 +840,15 @@ pub fn upload_video_resumable(
             }
         }
     }
+
+    on_progress(UploadProgress {
+        bytes_sent: total_bytes,
+        total_bytes,
+        speed_bps: 0.0,
+        fraction: 1.0,
+        eta_secs: Some(0.0),
+        stage: "Upload complete!".to_string(),
+    });
 
     Ok(UploadSuccess {
         studio_url: format!("https://studio.youtube.com/video/{video_id}/edit"),
@@ -825,6 +862,89 @@ pub fn upload_video_resumable(
 
 /// Maximum consecutive 308 responses that make no forward progress before giving up.
 const MAX_STALLED_CHUNK_RESPONSES: u32 = 5;
+
+/// Max bytes read per `ProgressReader::read` step (~64 KiB) so upload progress
+/// updates smoothly across the wire instead of jumping in 8 MiB blocks.
+const PROGRESS_READ_STEP: usize = 64 * 1024;
+
+/// Streaming `Read` wrapper over a chunk slice that emits incremental byte-level
+/// progress with EWMA-smoothed throughput and ETA, and honors cancellation mid-chunk.
+struct ProgressReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    chunk_offset: u64,
+    total_bytes: u64,
+    cancel: &'a AtomicBool,
+    on_progress: &'a mut dyn FnMut(UploadProgress),
+    ewma_bps: &'a mut f64,
+    last_emit_at: Instant,
+    last_emit_pos: usize,
+}
+
+impl<'a> Read for ProgressReader<'a> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "Upload cancelled.",
+            ));
+        }
+        if self.pos >= self.data.len() {
+            return Ok(0);
+        }
+        let max_step = out.len().min(PROGRESS_READ_STEP).min(self.data.len() - self.pos);
+        out[..max_step].copy_from_slice(&self.data[self.pos..self.pos + max_step]);
+        self.pos += max_step;
+
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_emit_at).as_secs_f64();
+        let delta_bytes = self.pos - self.last_emit_pos;
+        let finished_chunk = self.pos >= self.data.len();
+
+        if finished_chunk || delta_bytes >= PROGRESS_READ_STEP || dt >= 0.08 {
+            if dt > 0.001 && delta_bytes > 0 {
+                let inst_bps = delta_bytes as f64 / dt;
+                if *self.ewma_bps <= 0.0 {
+                    *self.ewma_bps = inst_bps;
+                } else {
+                    *self.ewma_bps = 0.25 * inst_bps + 0.75 * *self.ewma_bps;
+                }
+            }
+            self.last_emit_at = now;
+            self.last_emit_pos = self.pos;
+
+            let sent = (self.chunk_offset + self.pos as u64).min(self.total_bytes);
+            let raw_frac = if self.total_bytes > 0 {
+                sent as f64 / self.total_bytes as f64
+            } else {
+                0.0
+            };
+            let bar_frac = (0.02 + raw_frac * 0.94).clamp(0.02, 0.96) as f32;
+            let remaining = self.total_bytes.saturating_sub(sent) as f64;
+            let eta_secs = if *self.ewma_bps > 1024.0 {
+                Some(remaining / *self.ewma_bps)
+            } else {
+                None
+            };
+            let is_final_byte = sent >= self.total_bytes;
+            let stage = if is_final_byte {
+                "Finalizing on YouTube...".to_string()
+            } else {
+                format!("Uploading video ({:.0}%)...", raw_frac * 100.0)
+            };
+            (self.on_progress)(UploadProgress {
+                bytes_sent: sent,
+                total_bytes: self.total_bytes,
+                speed_bps: *self.ewma_bps,
+                fraction: if is_final_byte { 0.97 } else { bar_frac },
+                eta_secs: if is_final_byte { None } else { eta_secs },
+                stage,
+            });
+        }
+
+        Ok(max_step)
+    }
+}
 
 /// Upload `video_path` in `chunk_bytes` chunks to a resumable session URL and
 /// return the new video ID from the final 200/201 JSON response.
@@ -846,6 +966,7 @@ fn upload_chunks(
     let mut buf = vec![0u8; chunk_bytes.max(1)];
     let mut offset: u64 = 0;
     let mut stalled: u32 = 0;
+    let mut ewma_bps: f64 = 0.0;
     let started = Instant::now();
 
     while offset < total_bytes {
@@ -873,20 +994,42 @@ fn upload_chunks(
         let end_inclusive = offset + filled as u64 - 1;
         let content_range = format_content_range(offset, end_inclusive, total_bytes);
 
+        let mut reader = ProgressReader {
+            data: &buf[..filled],
+            pos: 0,
+            chunk_offset: offset,
+            total_bytes,
+            cancel,
+            on_progress,
+            ewma_bps: &mut ewma_bps,
+            last_emit_at: Instant::now(),
+            last_emit_pos: 0,
+        };
+
         let mut put_resp = chunk_agent
             .put(upload_url)
             .header("Content-Type", mime)
+            .header("Content-Length", &filled.to_string())
             .header("Content-Range", &content_range)
-            .send(&buf[..filled])
-            .map_err(|e| format!("Chunk upload failed at byte {offset}: {e}"))?;
+            .send(ureq::SendBody::from_reader(&mut reader))
+            .map_err(|e| {
+                if cancel.load(Ordering::Relaxed) {
+                    "Upload cancelled.".to_string()
+                } else {
+                    format!("Chunk upload failed at byte {offset}: {e}")
+                }
+            })?;
 
         let status = put_resp.status().as_u16();
         let sent_end = offset + filled as u64;
         let elapsed = started.elapsed().as_secs_f64().max(0.05);
+        let speed = if ewma_bps > 0.0 {
+            ewma_bps
+        } else {
+            sent_end as f64 / elapsed
+        };
 
         if status == 308 {
-            // Resume Incomplete: trust the server's Range header for how much it stored.
-            // Per Google's protocol, a 308 without a Range header means nothing was stored yet.
             let next = match put_resp
                 .headers()
                 .get("range")
@@ -913,14 +1056,24 @@ fn upload_chunks(
                 stalled = 0;
             }
             offset = next;
+            let raw_frac = if total_bytes > 0 {
+                offset as f64 / total_bytes as f64
+            } else {
+                0.0
+            };
+            let remaining = total_bytes.saturating_sub(offset) as f64;
+            let eta_secs = if speed > 1024.0 {
+                Some(remaining / speed)
+            } else {
+                None
+            };
             on_progress(UploadProgress {
                 bytes_sent: offset,
                 total_bytes,
-                speed_bps: offset as f64 / elapsed,
-                stage: format!(
-                    "Uploading video ({:.0}%)...",
-                    (offset as f64 / total_bytes as f64) * 100.0
-                ),
+                speed_bps: speed,
+                fraction: (0.02 + raw_frac * 0.94).clamp(0.02, 0.96) as f32,
+                eta_secs,
+                stage: format!("Uploading video ({:.0}%)...", raw_frac * 100.0),
             });
             continue;
         } else if (200..300).contains(&status) {
@@ -938,7 +1091,9 @@ fn upload_chunks(
             on_progress(UploadProgress {
                 bytes_sent: total_bytes,
                 total_bytes,
-                speed_bps: sent_end as f64 / elapsed,
+                speed_bps: speed,
+                fraction: 0.98,
+                eta_secs: Some(0.0),
                 stage: "Video uploaded! Finishing up...".to_string(),
             });
             return Ok(id);
@@ -952,6 +1107,362 @@ fn upload_chunks(
     }
 
     Err("Upload reached end of file without receiving a YouTube video ID.".to_string())
+}
+
+// -----------------------------------------------------------------------------
+// Game-Aware YouTube Title & SEO Tag Generator (Ollama + Strong Offline Fallback)
+// -----------------------------------------------------------------------------
+
+fn clean_ascii_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        let mapped = match ch {
+            '\u{2018}' | '\u{2019}' | '\u{201B}' => '\'',
+            '\u{201C}' | '\u{201D}' => '"',
+            '\u{2013}' | '\u{2014}' => '-',
+            '\u{00A0}' => ' ',
+            c if c.is_ascii() => c,
+            _ => continue,
+        };
+        out.push(mapped);
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn stem_tokens(filename: &str) -> Vec<String> {
+    let stem = Path::new(filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(filename);
+    stem.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .filter(|w| w.len() >= 2 && !w.chars().all(|c| c.is_ascii_digit()))
+        .map(|w| w.to_string())
+        .collect()
+}
+
+/// True if `candidate` mostly just parrots/echoes the raw filename stem.
+pub fn title_parrots_filename(candidate: &str, filename: &str) -> bool {
+    let stem_words = stem_tokens(filename);
+    if stem_words.is_empty() {
+        return false;
+    }
+    let cand_words: Vec<String> = candidate
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .filter(|w| w.len() >= 2)
+        .map(|w| w.to_string())
+        .collect();
+    if cand_words.is_empty() {
+        return true;
+    }
+    let hits = cand_words.iter().filter(|w| stem_words.contains(w)).count();
+    let ratio = hits as f32 / cand_words.len() as f32;
+    ratio >= 0.65 || (cand_words == stem_words)
+}
+
+/// Pack candidate SEO tags (deduplicated, lowercase/clean, ASCII-only) up to YouTube's 500-char limit.
+pub fn pack_seo_tags(candidates: &[String], is_short: bool) -> String {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    let mut used = 0usize;
+
+    let mut try_push = |raw: &str| {
+        let cleaned = clean_ascii_text(raw)
+            .trim_matches(|c: char| matches!(c, ',' | ';' | '#' | '"' | '\'' | '.' | '-' | ' '))
+            .to_ascii_lowercase();
+        if cleaned.len() < 2 || cleaned.len() > 60 {
+            return;
+        }
+        if !seen.insert(cleaned.clone()) {
+            return;
+        }
+        let extra = (if out.is_empty() { 0 } else { 1 })
+            + cleaned.chars().count()
+            + if cleaned.contains(' ') { 2 } else { 0 };
+        if used + extra <= YOUTUBE_TAGS_MAX_CHARS {
+            used += extra;
+            out.push(cleaned);
+        }
+    };
+
+    for c in candidates {
+        try_push(c);
+    }
+    if is_short {
+        try_push("shorts");
+        try_push("youtube shorts");
+    }
+    out.join(", ")
+}
+
+/// Build 4 distinct, click-worthy YouTube titles and game-aware SEO tags packed up to 500 chars.
+/// Never echoes or parrots the raw filename.
+pub fn generate_offline_seo(
+    game: &str,
+    filename: &str,
+    is_short: bool,
+    vibe: &str,
+    res_hint: &str,
+) -> SeoSuggestion {
+    let game_clean = clean_ascii_text(game);
+    let vibe_clean = clean_ascii_text(vibe);
+    let res_clean = clean_ascii_text(res_hint);
+    let has_game = !game_clean.is_empty();
+    let is_4k = res_clean.to_ascii_lowercase().contains("4k");
+    let vibe_lower = vibe_clean.to_ascii_lowercase();
+    let is_pvp = vibe_lower.contains("pvp")
+        || vibe_lower.contains("clutch")
+        || vibe_lower.contains("combat")
+        || vibe_lower.contains("ranked");
+
+    let mut titles: Vec<String> = if has_game {
+        if is_short {
+            vec![
+                format!("They Never Saw This Coming in {game_clean} #Shorts"),
+                format!("Pure Chaos in {game_clean} - 60 Seconds of Highlights #Shorts"),
+                format!("When Everything Goes Wrong in {game_clean} #Shorts"),
+                format!("Blink and You Miss It | {game_clean} Clips #Shorts"),
+            ]
+        } else if is_4k {
+            vec![
+                format!("Zero Mercy in {game_clean} - Best Action Highlights (4K)"),
+                format!("Everything Escalated Fast in {game_clean} | 4K Montage"),
+                format!("Cleanest Plays & Chaos in {game_clean} (4K 60fps)"),
+                format!("No One Walked Away From This | {game_clean} Highlights"),
+            ]
+        } else {
+            vec![
+                format!("Zero Mercy in {game_clean} - Best Action Highlights"),
+                format!("Everything Escalated Fast in {game_clean} | Gaming Montage"),
+                format!("The Moments Everyone Was Talking About in {game_clean}"),
+                format!("Cleanest Plays & Unfiltered Chaos | {game_clean} Clips"),
+            ]
+        }
+    } else if is_short {
+        vec![
+            "They Never Saw This Coming #Shorts".to_string(),
+            "Pure Chaos in Under 60 Seconds #Shorts".to_string(),
+            "When One Mistake Costs Everything #Shorts".to_string(),
+            "Blink and You Miss This Play #Shorts".to_string(),
+        ]
+    } else if is_4k {
+        vec![
+            "Zero Mercy - Best Gaming Highlights & Chaos (4K)".to_string(),
+            "Everything Escalated Way Too Fast | 4K Montage".to_string(),
+            "Cleanest Plays & Clutch Moments (4K 60fps)".to_string(),
+            "No One Expected That Ending | Highlights Montage".to_string(),
+        ]
+    } else {
+        vec![
+            "Zero Mercy - Best Gaming Highlights & Chaos".to_string(),
+            "Everything Escalated Way Too Fast | Highlights Montage".to_string(),
+            "Cleanest Plays & Clutch Moments Compilation".to_string(),
+            "No One Expected That Ending | Gaming Clips".to_string(),
+        ]
+    };
+
+    titles = titles
+        .into_iter()
+        .map(|t| truncate_chars(&clean_ascii_text(&t), YOUTUBE_TITLE_MAX_CHARS))
+        .filter(|t| !t.is_empty() && !title_parrots_filename(t, filename))
+        .collect();
+
+    let mut tag_pool: Vec<String> = Vec::new();
+    if has_game {
+        let g = game_clean.to_ascii_lowercase();
+        tag_pool.push(g.clone());
+        tag_pool.push(format!("{g} gameplay"));
+        tag_pool.push(format!("{g} highlights"));
+        tag_pool.push(format!("{g} clips"));
+        tag_pool.push(format!("{g} montage"));
+        tag_pool.push(format!("{g} moments"));
+        tag_pool.push(format!("{g} best moments"));
+        tag_pool.push(format!("{g} funny moments"));
+        if is_short {
+            tag_pool.push(format!("{g} shorts"));
+            tag_pool.push(format!("{g} youtube shorts"));
+            tag_pool.push("gaming shorts".to_string());
+        } else {
+            tag_pool.push(format!("{g} compilation"));
+            tag_pool.push(format!("{g} action"));
+        }
+        if is_4k {
+            tag_pool.push(format!("{g} 4k"));
+            tag_pool.push("4k gaming".to_string());
+        }
+        if is_pvp {
+            tag_pool.push(format!("{g} pvp"));
+            tag_pool.push(format!("{g} clutch"));
+            tag_pool.push("pvp highlights".to_string());
+        } else {
+            tag_pool.push(format!("{g} pvp"));
+            tag_pool.push(format!("{g} combat"));
+        }
+        tag_pool.push(format!("{g} pc gameplay"));
+        tag_pool.push(format!("{g} 2026"));
+    }
+
+    for part in vibe_clean.split([',', ';', '|', '-']) {
+        let p = part.trim().to_ascii_lowercase();
+        if p.len() >= 3 && p.len() <= 28 && p.split_whitespace().count() <= 3 {
+            tag_pool.push(p);
+        }
+    }
+
+    let tail = [
+        "gaming highlights",
+        "gaming montage",
+        "best gaming clips",
+        "clutch moments",
+        "epic gaming moments",
+        "pc gaming",
+        "gameplay highlights",
+        "action montage",
+        "multiplayer highlights",
+        "pvp montage",
+        "insane clips",
+        "highlight reel",
+        "gaming clips",
+        "best plays",
+        "gaming compilation",
+        "video games",
+        "pro plays",
+        "funny gaming moments",
+    ];
+    for t in tail {
+        tag_pool.push(t.to_string());
+    }
+
+    let tags_csv = pack_seo_tags(&tag_pool, is_short);
+    SeoSuggestion {
+        titles,
+        tags_csv,
+        used_ai: false,
+    }
+}
+
+/// Build the Ollama prompt for generating 4 distinct YouTube titles + rich SEO tags.
+pub fn build_youtube_seo_prompt(game: &str, is_short: bool, vibe: &str, res_hint: &str) -> String {
+    let game_line = if game.trim().is_empty() {
+        "Game: general gaming video (do not invent or guess a specific game name).".to_string()
+    } else {
+        format!("Game: {} (feature this exact game naturally in titles and SEO tags).", game.trim())
+    };
+    let format_line = if is_short {
+        "Format: YouTube Short (9:16 vertical, fast-paced, include #Shorts on at least 2 titles)."
+    } else if res_hint.to_ascii_lowercase().contains("4k") {
+        "Format: 4K YouTube Gaming Highlights / Montage."
+    } else {
+        "Format: YouTube Gaming Highlights / Montage."
+    };
+    let vibe_line = if vibe.trim().is_empty() {
+        String::new()
+    } else {
+        format!("\nChannel vibe: {}", vibe.trim())
+    };
+    format!(
+        "You are an expert YouTube gaming strategist and SEO copywriter.\n{game_line}\n{format_line}{vibe_line}\n\nWrite 4 DISTINCT, click-worthy YouTube titles (each under 80 chars, normal capitalization, NOT ALL CAPS):\n1) Hype / Action hook\n2) Curiosity / Story hook\n3) Short & punchy\n4) Clear descriptive highlight title\nNever use placeholder words like 'filename' or generic boring labels like 'My Video'.\n\nThen write 22 high-search-volume YouTube SEO tags (comma-separated, lowercase, 1-4 words each) that real players search for.\nWrite strictly in plain ASCII English only (no emoji, no CJK, no non-ASCII characters).\nReply with JSON ONLY: {{\"titles\": [\"...\", \"...\", \"...\", \"...\"], \"tags\": \"tag1, tag2, ...\"}}"
+    )
+}
+
+/// Parse Ollama's JSON response for 4 YouTube titles + tags, filtering out filename echoes
+/// and topping up with offline game-aware SEO tags to pack close to 500 chars.
+pub fn parse_youtube_seo_response(
+    raw: &str,
+    game: &str,
+    filename: &str,
+    is_short: bool,
+    vibe: &str,
+    res_hint: &str,
+) -> Option<SeoSuggestion> {
+    let val = crate::ollama::extract_json_object(raw)?;
+    let offline = generate_offline_seo(game, filename, is_short, vibe, res_hint);
+
+    let mut titles: Vec<String> = Vec::new();
+    if let Some(arr) = val.get("titles").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                let clean = truncate_chars(&clean_ascii_text(s), YOUTUBE_TITLE_MAX_CHARS);
+                if clean.len() >= 8
+                    && !title_parrots_filename(&clean, filename)
+                    && !titles.iter().any(|t| t.eq_ignore_ascii_case(&clean))
+                {
+                    titles.push(clean);
+                }
+            }
+        }
+    }
+    for fallback_t in &offline.titles {
+        if titles.len() >= 4 {
+            break;
+        }
+        if !titles.iter().any(|t| t.eq_ignore_ascii_case(fallback_t)) {
+            titles.push(fallback_t.clone());
+        }
+    }
+    titles.truncate(4);
+
+    let mut tag_candidates: Vec<String> = Vec::new();
+    if let Some(t_str) = val.get("tags").and_then(|v| v.as_str()) {
+        for t in t_str.split([',', ';', '\n']) {
+            tag_candidates.push(t.to_string());
+        }
+    } else if let Some(arr) = val.get("tags").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                tag_candidates.push(s.to_string());
+            }
+        }
+    }
+    for t in offline.tags_csv.split(',') {
+        tag_candidates.push(t.trim().to_string());
+    }
+
+    if titles.is_empty() {
+        return None;
+    }
+
+    Some(SeoSuggestion {
+        titles,
+        tags_csv: pack_seo_tags(&tag_candidates, is_short),
+        used_ai: true,
+    })
+}
+
+/// Generate 4 YouTube titles and 500-char-packed SEO tags using Ollama when enabled & reachable,
+/// seamlessly falling back to the smart game-aware offline generator otherwise.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_seo_with_fallback(
+    ollama_url: &str,
+    model: &str,
+    ai_enabled: bool,
+    game: &str,
+    filename: &str,
+    is_short: bool,
+    vibe: &str,
+    res_hint: &str,
+) -> SeoSuggestion {
+    if ai_enabled && !ollama_url.trim().is_empty() && !model.trim().is_empty() {
+        let prompt = build_youtube_seo_prompt(game, is_short, vibe, res_hint);
+        let opts = crate::ollama::GenOptions {
+            temperature: 0.70,
+            top_p: 0.9,
+            seed: None,
+        };
+        if let Ok(raw) = crate::ollama::generate(ollama_url, model, &prompt, &[], 35, None, opts) {
+            if let Some(parsed) =
+                parse_youtube_seo_response(&raw, game, filename, is_short, vibe, res_hint)
+            {
+                return parsed;
+            }
+        }
+    }
+    generate_offline_seo(game, filename, is_short, vibe, res_hint)
 }
 
 fn upload_thumbnail(access_token: &str, video_id: &str, thumb_path: &Path) -> Result<(), String> {
@@ -1168,5 +1679,99 @@ mod resumable_upload_tests {
                 );
             }
         }
+    }
+
+    /// Verify ProgressReader streams incremental ~64 KiB updates within a chunk,
+    /// handles 308 Resume Incomplete without Location, and never jumps to 1.0 before 200 OK.
+    #[test]
+    fn streaming_progress_reader_emits_incremental_updates_and_caps_before_finalize() {
+        let total = 220 * 1024usize; // 220 KiB -> multiple 64 KiB reads inside chunk 1
+        let chunk_size = 160 * 1024usize;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut count = 0usize;
+            let mut conn: Option<TcpStream> = None;
+            while count < 2 && Instant::now() < deadline {
+                if conn.is_none() {
+                    match listener.accept() {
+                        Ok((s, _)) => {
+                            s.set_nonblocking(false).unwrap();
+                            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                            let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+                            conn = Some(s);
+                        }
+                        Err(_) => {
+                            thread::sleep(Duration::from_millis(10));
+                            continue;
+                        }
+                    }
+                }
+                let stream = conn.as_mut().unwrap();
+                let Some((_headers, body)) = read_request(stream) else {
+                    conn = None;
+                    continue;
+                };
+                count += 1;
+                let response = if count == 1 {
+                    let end = body.len().saturating_sub(1);
+                    format!(
+                        "HTTP/1.1 308 Resume Incomplete\r\nRange: bytes=0-{end}\r\nContent-Length: 0\r\n\r\n"
+                    )
+                } else {
+                    let resp_body = "{\"id\":\"stream_ok_99\"}";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    )
+                };
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let path = temp_video("stream_prog", total);
+        let cancel = AtomicBool::new(false);
+        let agent = http_agent(10);
+        let url = format!("http://{addr}/upload-stream");
+        let mut events: Vec<UploadProgress> = Vec::new();
+        let result = upload_chunks(
+            &agent,
+            &url,
+            "video/mp4",
+            &path,
+            total as u64,
+            chunk_size,
+            &cancel,
+            &mut |p| events.push(p),
+        );
+        let _ = server.join();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(result, Ok("stream_ok_99".to_string()));
+        // Must have multiple incremental updates (220 KiB / 64 KiB >= 4 streaming ticks + chunk/final events)
+        assert!(
+            events.len() >= 4,
+            "expected incremental streaming progress updates, got only {}",
+            events.len()
+        );
+        // Bytes sent must be monotonically non-decreasing
+        for w in events.windows(2) {
+            assert!(w[1].bytes_sent >= w[0].bytes_sent);
+        }
+        // None of the streaming events before finalization should jump to 1.0
+        for ev in &events[..events.len() - 1] {
+            assert!(
+                ev.fraction <= 0.975,
+                "bar jumped too early to {} at stage {}",
+                ev.fraction,
+                ev.stage
+            );
+        }
+        assert!((events.last().unwrap().fraction - 0.98).abs() < 0.01);
     }
 }

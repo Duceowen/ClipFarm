@@ -417,6 +417,9 @@ mod tests {
             encoder: EncoderKind::Libx264,
             transition: TransitionPreset::FlashWhite,
             transition_dur: 0.4,
+            render_companion_short: false,
+            companion_short_max_secs: 120,
+            companion_short_ai: None,
             outro_secs: 2,
             mute_game_audio: false,
             music_path: None,
@@ -1766,6 +1769,192 @@ mod mega_cook_tests {
                 x += 64.0;
             }
             y += 32.0;
+        }
+    }
+}
+
+#[cfg(test)]
+mod v030_tests {
+    use crate::config::{AppConfig, TransitionPreset};
+    use crate::music_ui::{MusicPickTarget, MusicUi};
+    use crate::shorts_ui::ShortsUi;
+    use crate::stitch::{build_companion_short_filter, select_companion_short_plan};
+    use crate::youtube::{
+        generate_offline_seo, parse_youtube_seo_response, raw_tags_char_count,
+        title_parrots_filename, YOUTUBE_TAGS_MAX_CHARS,
+    };
+    use crate::youtube_ui::YouTubeUi;
+    use eframe::egui;
+    use std::path::PathBuf;
+
+    #[test]
+    fn test_game_aware_seo_titles_and_500_char_tags() {
+        let filename = "my_random_clip_2026_final.mp4";
+        let seo_4k = generate_offline_seo("Valorant", filename, false, "clutch pvp", "4K");
+        assert_eq!(seo_4k.titles.len(), 4);
+        for t in &seo_4k.titles {
+            assert!(t.is_ascii(), "title must stay ASCII: {t}");
+            assert!(!title_parrots_filename(t, filename), "title parroted filename: {t}");
+            assert!(t.contains("Valorant"), "title should feature game: {t}");
+        }
+        let chars_4k = raw_tags_char_count(&seo_4k.tags_csv, false);
+        assert!(chars_4k <= YOUTUBE_TAGS_MAX_CHARS, "tags exceeded 500 chars: {chars_4k}");
+        assert!(chars_4k >= 300, "tags should pack well toward 500 chars, got {chars_4k}");
+        assert!(seo_4k.tags_csv.contains("valorant gameplay"));
+        assert!(seo_4k.tags_csv.contains("valorant 4k"));
+
+        let seo_short = generate_offline_seo("Helldivers 2", filename, true, "", "");
+        assert_eq!(seo_short.titles.len(), 4);
+        assert!(seo_short.titles.iter().any(|t| t.contains("#Shorts")));
+        assert!(seo_short.tags_csv.contains("helldivers 2 shorts"));
+        assert!(raw_tags_char_count(&seo_short.tags_csv, true) <= YOUTUBE_TAGS_MAX_CHARS);
+
+        // Parser must reject filename-parroting AI titles and strip CJK/non-ASCII
+        let raw_ai = r#"{"titles": ["my random clip final", "Unbelievable 1v4 Clutch in Valorant", "漢字テスト"], "tags": "valorant, valorant clutch, 漢字, valorant"}"#;
+        let parsed = parse_youtube_seo_response(raw_ai, "Valorant", filename, false, "", "1080p")
+            .expect("should parse AI SEO JSON");
+        assert!(parsed.used_ai);
+        assert_eq!(parsed.titles.len(), 4);
+        assert!(parsed.titles[0].contains("Unbelievable 1v4 Clutch"));
+        for t in &parsed.titles {
+            assert!(t.is_ascii());
+            assert!(!title_parrots_filename(t, filename));
+        }
+        assert!(parsed.tags_csv.is_ascii());
+        assert!(raw_tags_char_count(&parsed.tags_csv, false) <= YOUTUBE_TAGS_MAX_CHARS);
+    }
+
+    #[test]
+    fn test_app_config_v030_backwards_compat() {
+        let old_json = r#"{"youtube_default_category":"20","youtube_default_privacy":"private"}"#;
+        let cfg: AppConfig = serde_json::from_str(old_json).expect("old config should deserialize");
+        assert_eq!(cfg.youtube_game, "");
+        assert!(!cfg.render_companion_short);
+        assert_eq!(cfg.companion_short_max_secs, 120);
+
+        let mut cfg2 = cfg;
+        cfg2.youtube_game = "Minecraft".to_string();
+        cfg2.render_companion_short = true;
+        cfg2.companion_short_max_secs = 90;
+        let roundtrip: AppConfig =
+            serde_json::from_str(&serde_json::to_string(&cfg2).unwrap()).unwrap();
+        assert_eq!(roundtrip.youtube_game, "Minecraft");
+        assert!(roundtrip.render_companion_short);
+        assert_eq!(roundtrip.companion_short_max_secs, 90);
+    }
+
+    #[test]
+    fn test_companion_short_plan_and_filtergraph_shared_music() {
+        let durs = vec![25.0, 12.0, 30.0, 18.0];
+        let offline = select_companion_short_plan(&durs, None, 60.0);
+        assert!(!offline.is_empty());
+        let indices: Vec<usize> = offline.iter().map(|x| x.0).collect();
+        // Distinct from main video order [0, 1, 2, 3]
+        assert_ne!(indices, vec![0, 1, 2, 3]);
+        assert_eq!(indices[0], 1, "punchy ~12s clip should open the offline Short");
+        let total: f64 = offline.iter().map(|x| x.1).sum();
+        assert!(total <= 60.01, "companion Short exceeded 60s budget: {total}");
+
+        let ai_plan = select_companion_short_plan(&durs, Some(&[2, 0, 3, 1]), 50.0);
+        assert_eq!(ai_plan[0].0, 2);
+        assert_eq!(ai_plan[1].0, 0);
+        let ai_total: f64 = ai_plan.iter().map(|x| x.1).sum();
+        assert!(ai_total <= 50.01);
+
+        let specs = vec![(1920, 1080, true, 12.0), (1920, 1080, true, 18.0)];
+        let (fc, v_out, a_out, dur) = build_companion_short_filter(
+            &specs,
+            60,
+            TransitionPreset::QuickFade,
+            0.35,
+            true,
+            Some(2),
+        );
+        assert!(fc.contains("scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920"));
+        assert!(fc.contains("[2:a:0]"));
+        assert!(fc.contains("amix=inputs=2"));
+        assert_eq!(v_out, "[sxv1]");
+        assert_eq!(a_out.as_deref(), Some("[saout]"));
+        assert!(dur > 29.0 && dur < 30.0);
+    }
+
+    #[test]
+    fn test_shorts_compiled_video_defaults_game_audio_off() {
+        let out_dir = PathBuf::from("/tmp/videos/_compiled");
+        assert!(ShortsUi::is_compiled_video_path(
+            &PathBuf::from("/tmp/videos/_compiled/montage_2026.mp4"),
+            &out_dir
+        ));
+        assert!(ShortsUi::is_compiled_video_path(
+            &PathBuf::from("/other/_compiled/clip.mp4"),
+            &out_dir
+        ));
+        assert!(!ShortsUi::is_compiled_video_path(
+            &PathBuf::from("/tmp/videos/raw_clip_01.mp4"),
+            &out_dir
+        ));
+    }
+
+    #[test]
+    fn test_headless_ui_v030_smoke_across_youtube_music_shorts() {
+        let ctx = egui::Context::default();
+        let mut cfg = AppConfig::default();
+        cfg.youtube_default_category = "20".to_string();
+        cfg.youtube_game = "Rocket League".to_string();
+        cfg.youtube_client_id = "secret-client-id-123".to_string();
+        cfg.youtube_client_secret = "secret-client-sec-456".to_string();
+
+        let mut yt = YouTubeUi::new();
+        let mut music = MusicUi::new();
+        music.pick_target = Some(MusicPickTarget::Shorts);
+        let mut shorts = ShortsUi::new();
+        let tools = crate::ffmpeg::Tools {
+            ffmpeg: None,
+            ffprobe: None,
+            ffplay: None,
+        };
+
+        for size in [egui::vec2(960.0, 640.0), egui::vec2(1280.0, 840.0)] {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size));
+            let _ = ctx.run(raw.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = yt.ui(ui, ctx, &mut cfg, &[], &[]);
+                });
+            });
+            let _ = ctx.run(raw.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut vol = 45u8;
+                    let mut muted = false;
+                    let mut curated = true;
+                    let _ = music.ui(
+                        ui,
+                        &std::env::temp_dir(),
+                        None,
+                        None,
+                        None,
+                        Some(120.0),
+                        &mut vol,
+                        &mut muted,
+                        &mut curated,
+                    );
+                });
+            });
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = shorts.ui(
+                        ui,
+                        ctx,
+                        &tools,
+                        &cfg,
+                        crate::ffmpeg::EncoderKind::Libx264,
+                        false,
+                        String::new(),
+                        45,
+                        false,
+                    );
+                });
+            });
         }
     }
 }

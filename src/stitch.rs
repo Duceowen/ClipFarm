@@ -13,6 +13,14 @@ pub struct ClipSegment {
 }
 
 #[derive(Debug, Clone)]
+pub struct CompanionShortAiConfig {
+    pub ollama_url: String,
+    pub ollama_model: String,
+    pub game: String,
+    pub vibe: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct StitchJob {
     pub ffmpeg: PathBuf,
     pub ffprobe: PathBuf,
@@ -30,11 +38,15 @@ pub struct StitchJob {
     pub music_path: Option<PathBuf>,
     pub move_to_archive: bool,
     pub output_label: String,
+    pub render_companion_short: bool,
+    pub companion_short_max_secs: u32,
+    pub companion_short_ai: Option<CompanionShortAiConfig>,
 }
 
 #[derive(Debug, Clone)]
 pub struct StitchResult {
     pub output_path: PathBuf,
+    pub companion_short_path: Option<PathBuf>,
     pub archived_count: usize,
     pub archive_problems: Vec<String>,
 }
@@ -127,6 +139,192 @@ pub fn archive_clips(
         }
     }
     (moved, problems)
+}
+
+
+/// Choose a distinct, hook-first clip plan `Vec<(clip_index, duration_secs)>` for a
+/// companion 9:16 Short capped at `max_secs`.
+/// - When `ai_order` is provided (from Ollama), honors that priority order.
+/// - Offline fallback reorders clips distinctly from the main video's `0..n` order,
+///   leading with a punchy mid/short hook clip.
+pub fn select_companion_short_plan(
+    durations: &[f64],
+    ai_order: Option<&[usize]>,
+    max_secs: f64,
+) -> Vec<(usize, f64)> {
+    let n = durations.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let budget = max_secs.clamp(10.0, 180.0);
+
+    let mut order: Vec<usize> = Vec::with_capacity(n);
+    if let Some(ai) = ai_order {
+        for &idx in ai {
+            if idx < n && !order.contains(&idx) {
+                order.push(idx);
+            }
+        }
+        for i in 0..n {
+            if !order.contains(&i) {
+                order.push(i);
+            }
+        }
+    } else if n == 1 {
+        order.push(0);
+    } else {
+        // Offline hook-first order: prefer a punchy non-first clip (5..25s) as the opener,
+        // then interleave remaining clips in reverse/rotated order so it feels distinct from 0..n.
+        let hook_idx = (1..n)
+            .min_by(|&a, &b| {
+                let da = (durations[a] - 12.0).abs();
+                let db = (durations[b] - 12.0).abs();
+                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .unwrap_or(n - 1);
+        order.push(hook_idx);
+        for i in (0..n).rev() {
+            if i != hook_idx {
+                order.push(i);
+            }
+        }
+    }
+
+    let mut plan: Vec<(usize, f64)> = Vec::new();
+    let mut used = 0.0f64;
+    for idx in order {
+        let d = durations[idx].max(0.5);
+        let rem = budget - used;
+        if rem <= 0.1 {
+            break;
+        }
+        if plan.is_empty() {
+            let take = d.min(budget);
+            plan.push((idx, take));
+            used += take;
+        } else if d <= rem {
+            plan.push((idx, d));
+            used += d;
+        } else if rem >= 3.0 {
+            plan.push((idx, rem));
+            used += rem;
+            break;
+        }
+    }
+    plan
+}
+
+/// Build the 1080x1920 9:16 FFmpeg filter_complex for rendering a companion Short
+/// directly from raw source clips with clean game audio + shared background music.
+/// `clip_specs` is `(width, height, has_audio, duration_secs)` per selected clip.
+pub fn build_companion_short_filter(
+    clip_specs: &[(u32, u32, bool, f64)],
+    fps: u32,
+    transition: TransitionPreset,
+    transition_dur: f64,
+    keep_game_audio: bool,
+    music_input_idx: Option<usize>,
+) -> (String, String, Option<String>, f64) {
+    let n = clip_specs.len();
+    let mut fc = String::new();
+
+    for (i, &(_w, _h, has_audio, dur)) in clip_specs.iter().enumerate() {
+        fc.push_str(&format!(
+            "[{i}:v:0]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1,setpts=PTS-STARTPTS,fps={fps},format=yuv420p[sv{i}];\n"
+        ));
+        if keep_game_audio {
+            if has_audio {
+                fc.push_str(&format!(
+                    "[{i}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[sa{i}];\n"
+                ));
+            } else {
+                fc.push_str(&format!(
+                    "anullsrc=r=48000:cl=stereo,atrim=0:{dur:.3},asetpts=PTS-STARTPTS[sa{i}];\n"
+                ));
+            }
+        }
+    }
+
+    let (cur_v, cur_a, timeline_dur) = if n == 1 {
+        (
+            "[sv0]".to_string(),
+            if keep_game_audio { Some("[sa0]".to_string()) } else { None },
+            clip_specs[0].3,
+        )
+    } else if let Some(xfade_name) = transition.xfade_name() {
+        let mut prev_v = "[sv0]".to_string();
+        let mut prev_a = "[sa0]".to_string();
+        let mut acc_dur = clip_specs[0].3;
+
+        for i in 1..n {
+            let next_dur = clip_specs[i].3;
+            let d = transition_dur
+                .clamp(0.15, 1.0)
+                .min(acc_dur * 0.4)
+                .min(next_dur * 0.4)
+                .max(0.1);
+            let offset = (acc_dur - d).max(0.05);
+            let out_v = format!("[sxv{i}]");
+            fc.push_str(&format!(
+                "{prev_v}[sv{i}]xfade=transition={xfade_name}:duration={d:.3}:offset={offset:.3}{out_v};\n"
+            ));
+            prev_v = out_v;
+            if keep_game_audio {
+                let out_a = format!("[sxa{i}]");
+                fc.push_str(&format!(
+                    "{prev_a}[sa{i}]acrossfade=d={d:.3}:c1=tri:c2=tri{out_a};\n"
+                ));
+                prev_a = out_a;
+            }
+            acc_dur = offset + next_dur;
+        }
+        (
+            prev_v,
+            if keep_game_audio { Some(prev_a) } else { None },
+            acc_dur,
+        )
+    } else {
+        let mut concat_inputs = String::new();
+        for i in 0..n {
+            concat_inputs.push_str(&format!("[sv{i}]"));
+            if keep_game_audio {
+                concat_inputs.push_str(&format!("[sa{i}]"));
+            }
+        }
+        if keep_game_audio {
+            fc.push_str(&format!("{concat_inputs}concat=n={n}:v=1:a=1[scv][sca];\n"));
+        } else {
+            fc.push_str(&format!("{concat_inputs}concat=n={n}:v=1:a=0[scv];\n"));
+        }
+        let sum_dur: f64 = clip_specs.iter().map(|x| x.3).sum();
+        (
+            "[scv]".to_string(),
+            if keep_game_audio { Some("[sca]".to_string()) } else { None },
+            sum_dur,
+        )
+    };
+
+    let final_a = if let Some(midx) = music_input_idx {
+        let fade_dur = 1.8f64.min(timeline_dur * 0.25);
+        let fade_st = (timeline_dur - fade_dur).max(0.0);
+        let vol = if keep_game_audio { 0.35 } else { 0.85 };
+        fc.push_str(&format!(
+            "[{midx}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=0:{timeline_dur:.3},asetpts=PTS-STARTPTS,volume={vol:.2},afade=t=out:st={fade_st:.3}:d={fade_dur:.3}[smus];\n"
+        ));
+        if let Some(ref ga) = cur_a {
+            fc.push_str(&format!(
+                "{ga}[smus]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[saout];\n"
+            ));
+            Some("[saout]".to_string())
+        } else {
+            Some("[smus]".to_string())
+        }
+    } else {
+        cur_a
+    };
+
+    let fc_clean = fc.trim_end().trim_end_matches(';').to_string();
+    (fc_clean, cur_v, final_a, timeline_dur)
 }
 
 pub fn run_stitch<F>(job: &StitchJob, mut on_progress: F) -> Result<StitchResult, String>
@@ -384,10 +582,16 @@ where
     cmd.args(["-movflags", "+faststart"]).arg(&out_path);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
+    let main_max_pct: f32 = if job.render_companion_short { 0.55 } else { 0.98 };
+    let main_prefix = if job.render_companion_short {
+        "Rendering main video"
+    } else {
+        "Encoding"
+    };
     on_progress(
-        0.05,
+        0.04,
         &format!(
-            "Encoding {} clip(s) with {} ({out_w}x{out_h})...",
+            "{main_prefix}: {} clip(s) with {} ({out_w}x{out_h})...",
             n,
             job.encoder.display_label()
         ),
@@ -412,16 +616,17 @@ where
             if let Some(val) = line.strip_prefix("out_time_us=") {
                 if let Ok(us) = val.trim().parse::<f64>() {
                     let secs = us / 1_000_000.0;
-                    let pct = if timeline_dur > 0.1 {
+                    let raw_pct = if timeline_dur > 0.1 {
                         (secs / timeline_dur).clamp(0.0, 0.99) as f32
                     } else {
                         0.5
                     };
+                    let mapped_pct = (0.04 + raw_pct * (main_max_pct - 0.04)).clamp(0.04, main_max_pct);
                     on_progress(
-                        pct,
+                        mapped_pct,
                         &format!(
-                            "Encoding... {:.0}% ({:.0}s / {:.0}s)",
-                            pct * 100.0,
+                            "{main_prefix}... {:.0}% ({:.0}s / {:.0}s)",
+                            raw_pct * 100.0,
                             secs.min(timeline_dur),
                             timeline_dur
                         ),
@@ -445,8 +650,174 @@ where
         return Err(format!("FFmpeg failed (exit {:?}):\n{tail}", status.code()));
     }
 
+    // Optional Phase 2: Render companion 9:16 Short directly from raw source clips
+    // (before archiving clips!) sharing the exact same music track with distinct hook-first ordering.
+    let mut companion_short_path: Option<PathBuf> = None;
+    if job.render_companion_short {
+        let max_s = (job.companion_short_max_secs.clamp(15, 180)) as f64;
+        let durations: Vec<f64> = infos.iter().map(|x| x.3).collect();
+
+        let ai_order: Option<Vec<usize>> = if infos.len() >= 2 {
+            if let Some(ref ai) = job.companion_short_ai {
+                on_progress(0.56, "AI picking companion Short order...");
+                let clip_tuples: Vec<(PathBuf, Option<f64>, Option<(f64, f64)>)> = infos
+                    .iter()
+                    .map(|(p, info, st, dur)| (p.clone(), Some(info.duration), Some((*st, *st + *dur))))
+                    .collect();
+                crate::ollama::order_companion_short_clips(
+                    &job.ffmpeg,
+                    Some(&job.ffprobe),
+                    &clip_tuples,
+                    max_s,
+                    &ai.ollama_url,
+                    &ai.ollama_model,
+                    None,
+                    &ai.game,
+                    &ai.vibe,
+                )
+                .ok()
+                .map(|o| o.order)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let plan = select_companion_short_plan(&durations, ai_order.as_deref(), max_s);
+        if !plan.is_empty() {
+            on_progress(0.60, "Rendering companion Short (9:16)...");
+            let mut scmd = cmd_no_window(&job.ffmpeg);
+            scmd.args(["-hide_banner", "-nostdin", "-y", "-v", "error", "-progress", "pipe:1"]);
+
+            let mut specs = Vec::with_capacity(plan.len());
+            for &(idx, seg_dur) in &plan {
+                let (ref path, ref info, start, _orig_dur) = infos[idx];
+                scmd.args([
+                    "-ss",
+                    &format!("{start:.3}"),
+                    "-t",
+                    &format!("{seg_dur:.3}"),
+                    "-i",
+                ])
+                .arg(path);
+                specs.push((info.width, info.height, info.has_audio, seg_dur));
+            }
+
+            let s_music_idx = if has_music {
+                let mp = job.music_path.as_ref().unwrap();
+                scmd.args(["-stream_loop", "-1", "-i"]).arg(mp);
+                Some(plan.len())
+            } else {
+                None
+            };
+
+            let (sfc, s_cur_v, s_final_a, s_dur) = build_companion_short_filter(
+                &specs,
+                fps,
+                job.transition,
+                job.transition_dur,
+                keep_game_audio,
+                s_music_idx,
+            );
+
+            let main_stem = out_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("video");
+            let short_out = job.output_dir.join(format!("{main_stem}_short.mp4"));
+
+            let s_script_path: Option<PathBuf> = if sfc.len() <= 20_000 {
+                scmd.arg("-filter_complex").arg(&sfc);
+                None
+            } else {
+                let sp = std::env::temp_dir().join(format!(
+                    "clipfarm_sfc_{}_{}.txt",
+                    std::process::id(),
+                    stamp
+                ));
+                std::fs::write(&sp, &sfc)
+                    .map_err(|e| format!("Failed to write short filter script: {e}"))?;
+                scmd.arg("-/filter_complex").arg(&sp);
+                Some(sp)
+            };
+
+            scmd.args(["-map", &s_cur_v]);
+            if let Some(ref fa) = s_final_a {
+                scmd.args(["-map", fa]);
+            }
+            scmd.args(job.encoder.ffmpeg_args());
+            scmd.args(["-pix_fmt", "yuv420p"]);
+            if want_audio_stream && s_final_a.is_some() {
+                scmd.args(["-c:a", "aac", "-b:a", "192k"]);
+            } else {
+                scmd.arg("-an");
+            }
+            scmd.args(["-movflags", "+faststart"]).arg(&short_out);
+            scmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+            let mut schild = scmd
+                .spawn()
+                .map_err(|e| format!("Could not start ffmpeg for companion Short: {e}"))?;
+            let s_err_handle = schild.stderr.take().map(|err_pipe| {
+                std::thread::spawn(move || {
+                    let mut s = String::new();
+                    let mut r = BufReader::new(err_pipe);
+                    let _ = std::io::Read::read_to_string(&mut r, &mut s);
+                    s
+                })
+            });
+
+            if let Some(stdout_pipe) = schild.stdout.take() {
+                let reader = BufReader::new(stdout_pipe);
+                for line in reader.lines().map_while(Result::ok) {
+                    if let Some(val) = line.strip_prefix("out_time_us=") {
+                        if let Ok(us) = val.trim().parse::<f64>() {
+                            let secs = us / 1_000_000.0;
+                            let raw_pct = if s_dur > 0.1 {
+                                (secs / s_dur).clamp(0.0, 0.99) as f32
+                            } else {
+                                0.5
+                            };
+                            let mapped = (0.60 + raw_pct * 0.37).clamp(0.60, 0.97);
+                            on_progress(
+                                mapped,
+                                &format!(
+                                    "Rendering companion Short (9:16)... {:.0}% ({:.0}s / {:.0}s)",
+                                    raw_pct * 100.0,
+                                    secs.min(s_dur),
+                                    s_dur
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+
+            let s_status = schild
+                .wait()
+                .map_err(|e| format!("Failed waiting for companion Short ffmpeg: {e}"))?;
+            if let Some(ref sp) = s_script_path {
+                let _ = std::fs::remove_file(sp);
+            }
+            let s_stderr = s_err_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            if s_status.success() && short_out.is_file() {
+                companion_short_path = Some(short_out);
+            } else {
+                let _ = std::fs::remove_file(&short_out);
+                let tail: String = s_stderr.chars().take(800).collect();
+                return Err(format!(
+                    "Main video succeeded, but companion Short failed (exit {:?}):\n{tail}",
+                    s_status.code()
+                ));
+            }
+        }
+    }
+
     let (archived_count, archive_problems) = if job.move_to_archive {
-        on_progress(0.99, "Moving used clips to archive...");
+        on_progress(0.98, "Moving used clips to archive...");
         let used_paths: Vec<PathBuf> = job.segments.iter().map(|s| s.path.clone()).collect();
         archive_clips(&used_paths, &job.clips_root, &job.archive_dir)
     } else {
@@ -456,6 +827,7 @@ where
     on_progress(1.0, "Done!");
     Ok(StitchResult {
         output_path: out_path,
+        companion_short_path,
         archived_count,
         archive_problems,
     })

@@ -1721,3 +1721,78 @@ pub fn apply_clip_order<T: Clone, F: Fn(&T) -> PathBuf>(
     }
     out
 }
+
+/// Prompt Ollama to pick and order the punchiest clips for a companion 9:16 YouTube Short
+/// that feels distinct from the main video's 1..count order and fits within `max_secs`.
+pub fn prompt_companion_short_order(
+    count: usize,
+    infos: &[String],
+    max_secs: f64,
+    game: &str,
+    vibe: &str,
+) -> String {
+    let list = infos.join("\n");
+    let game_clause = if game.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" Game: {}.", game.trim())
+    };
+    format!(
+        "This image is a contact sheet of {count} numbered tiles (1 to {count}) from a gaming montage whose main 16:9 video plays in the order 1..{count}. Clips:\n{list}\n\nChoose a DIFFERENT, high-hook play order for a companion 9:16 YouTube Short (target <= {max_secs:.0}s total) that shares the same music track:\n- Position 1 MUST be the single most explosive/attention-grabbing hook clip (prefer NOT starting with clip 1 if another clip hooks harder).\n- Order the remaining clips for fast vertical Shorts pacing, distinct from the 1, 2, 3... main-video order.\n- Include every clip number from 1 to {count} in priority order (the exporter will stop cleanly at {max_secs:.0}s).{game_clause}{} \nReply with JSON only: {{\"order\": [<clip numbers in Shorts priority order>], \"reason\": \"<short pacing note, max 20 words>\"}}",
+        vibe_clause(vibe)
+    )
+}
+
+/// Ask Ollama to choose a distinct hook-first clip priority order for a companion 9:16 Short.
+#[allow(clippy::too_many_arguments)]
+pub fn order_companion_short_clips(
+    ffmpeg: &Path,
+    ffprobe: Option<&Path>,
+    clips: &[(PathBuf, Option<f64>, Option<(f64, f64)>)],
+    max_secs: f64,
+    url: &str,
+    model: &str,
+    cancel: Option<&AtomicBool>,
+    game: &str,
+    vibe: &str,
+) -> Result<OrderOutcome, String> {
+    let mut frames = Vec::new();
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut infos = Vec::new();
+    for (path, dur, trim) in clips.iter().take(MAX_ORDER_CLIPS) {
+        if is_cancelled(cancel) {
+            return Err("Cancelled.".to_string());
+        }
+        let d = dur
+            .or_else(|| ffprobe.and_then(|fp| crate::ffmpeg::probe_video(fp, path).ok().map(|i| i.duration)))
+            .unwrap_or(10.0);
+        let (s, e) = match trim {
+            Some((s, e)) if *e > *s => (*s, *e),
+            _ => (0.0, (d - 0.1).max(0.1)),
+        };
+        let span = (e - s).max(0.1);
+        let ts = s + span * 0.5;
+        let img = crate::ffmpeg::grab_frame_png(ffmpeg, path, ts, Some(TILE_W))
+            .ok()
+            .and_then(|p| crate::thumbnail::decode_png_rgba(&p).ok())
+            .unwrap_or_else(|| RgbaImage::from_pixel(TILE_W, TILE_H, Rgba([0, 0, 0, 255])));
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("clip").to_string();
+        infos.push(format!("{}: \"{}\" ({:.0}s)", frames.len() + 1, name, span));
+        frames.push(img);
+        candidates.push(path.clone());
+    }
+    if frames.len() < 2 {
+        return Err("Need at least 2 clips to reorder.".to_string());
+    }
+    let sheet = build_contact_sheet_wide_jpeg(&frames)?;
+    let prompt = prompt_companion_short_order(frames.len(), &infos, max_secs, game, vibe);
+    let text = generate(url, model, &prompt, &[&sheet], 45, cancel, ORDER_OPTS)?;
+    let parsed = parse_clip_order(&text, frames.len())?;
+    Ok(OrderOutcome {
+        candidates,
+        order: parsed.order,
+        reason: parsed.reason,
+        repaired: parsed.repaired,
+        raw: text,
+    })
+}

@@ -6,15 +6,16 @@ use crate::config::AppConfig;
 use crate::ffmpeg::reveal_file_in_explorer;
 use crate::library::{fmt_dur, human_size, CompiledVideoEntry, SavedThumbEntry};
 use crate::theme::{
-    banner_frame, card_frame, pill, primary_cta, step_header, ACCENT, COLOR_ERR, COLOR_INFO,
-    COLOR_OK, COLOR_WARN, TEXT_MAIN, TEXT_MUTED,
+    banner_frame, card_frame, format_eta, pill, primary_cta, step_header, studio_progress_bar,
+    ACCENT, COLOR_AI, COLOR_ERR, COLOR_INFO, COLOR_OK, COLOR_WARN, TEXT_MAIN, TEXT_MUTED,
 };
 use crate::youtube::{
     default_title_from_path, detect_matching_thumbnail, format_clipboard_bundle, format_description,
-    open_url_in_browser, parse_and_clamp_tags, raw_tags_char_count, run_oauth_sign_in,
-    upload_video_resumable, OAuthSignInResult, UploadMetadata, UploadProgress, UploadSuccess,
-    GOOGLE_CLOUD_YOUTUBE_API_URL, YOUTUBE_CATEGORIES, YOUTUBE_PRIVACIES,
-    YOUTUBE_STUDIO_UPLOAD_URL, YOUTUBE_TAGS_MAX_CHARS, YOUTUBE_TITLE_MAX_CHARS,
+    generate_seo_with_fallback, open_url_in_browser, parse_and_clamp_tags, raw_tags_char_count,
+    run_oauth_sign_in, title_parrots_filename, upload_video_resumable, OAuthSignInResult,
+    SeoSuggestion, UploadMetadata, UploadProgress, UploadSuccess, GOOGLE_CLOUD_YOUTUBE_API_URL,
+    POPULAR_GAME_PRESETS, YOUTUBE_CATEGORIES, YOUTUBE_PRIVACIES, YOUTUBE_STUDIO_UPLOAD_URL,
+    YOUTUBE_TAGS_MAX_CHARS, YOUTUBE_TITLE_MAX_CHARS,
 };
 use eframe::egui::{self, Color32, RichText};
 use std::path::PathBuf;
@@ -31,6 +32,7 @@ enum YtEvent {
     OAuthFinished(Result<OAuthSignInResult, String>),
     UploadProgress(UploadProgress),
     UploadFinished(Result<UploadSuccess, String>),
+    SeoFinished(SeoSuggestion),
 }
 
 pub struct YouTubeUi {
@@ -48,9 +50,13 @@ pub struct YouTubeUi {
     music_credit: String,
     is_short: bool,
 
-    // OAuth & setup state
+    // Game-aware Title & SEO Tag suggestions
+    suggested_titles: Vec<String>,
+    seo_busy: bool,
+    seo_note: String,
+
+    // OAuth & setup state (Client ID & Secret are ALWAYS masked)
     show_setup_guide: bool,
-    show_client_secret: bool,
     signing_in: bool,
     oauth_cancel: Arc<AtomicBool>,
     auth_error: Option<String>,
@@ -61,6 +67,8 @@ pub struct YouTubeUi {
     upload_bytes_sent: u64,
     upload_total_bytes: u64,
     upload_speed_bps: f64,
+    upload_fraction: f32,
+    upload_eta_secs: Option<f64>,
     upload_stage: String,
     upload_error: Option<String>,
     last_success: Option<UploadSuccess>,
@@ -79,8 +87,10 @@ impl YouTubeUi {
             tags_csv: String::new(),
             music_credit: String::new(),
             is_short: false,
+            suggested_titles: Vec::new(),
+            seo_busy: false,
+            seo_note: String::new(),
             show_setup_guide: false,
-            show_client_secret: false,
             signing_in: false,
             oauth_cancel: Arc::new(AtomicBool::new(false)),
             auth_error: None,
@@ -89,6 +99,8 @@ impl YouTubeUi {
             upload_bytes_sent: 0,
             upload_total_bytes: 0,
             upload_speed_bps: 0.0,
+            upload_fraction: 0.0,
+            upload_eta_secs: None,
             upload_stage: String::new(),
             upload_error: None,
             last_success: None,
@@ -96,7 +108,12 @@ impl YouTubeUi {
     }
 
     pub fn busy(&self) -> bool {
-        self.signing_in || self.uploading
+        self.signing_in || self.uploading || self.seo_busy
+    }
+
+    /// Automatically attach a freshly saved thumbnail from Thumbnail Maker.
+    pub fn set_thumbnail(&mut self, thumb_path: PathBuf) {
+        self.thumbnail_path = Some(thumb_path);
     }
 
     /// Pre-load a video into the YouTube Upload tab from Stitcher, Shorts Remix, or My Videos.
@@ -171,7 +188,33 @@ impl YouTubeUi {
                     self.upload_bytes_sent = p.bytes_sent;
                     self.upload_total_bytes = p.total_bytes;
                     self.upload_speed_bps = p.speed_bps;
+                    self.upload_fraction = p.fraction;
+                    self.upload_eta_secs = p.eta_secs;
                     self.upload_stage = p.stage;
+                }
+                YtEvent::SeoFinished(seo) => {
+                    self.seo_busy = false;
+                    self.suggested_titles = seo.titles.clone();
+                    let fname = self
+                        .video_path
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("");
+                    if let Some(first) = seo.titles.first() {
+                        if self.title.trim().is_empty() || title_parrots_filename(&self.title, fname) {
+                            self.title = first.clone();
+                        }
+                    }
+                    if !seo.tags_csv.trim().is_empty() {
+                        self.tags_csv = seo.tags_csv;
+                    }
+                    self.seo_note = if seo.used_ai {
+                        "AI generated 4 title picks & 500-char SEO tags.".to_string()
+                    } else {
+                        "Generated 4 game-aware title picks & 500-char SEO tags.".to_string()
+                    };
+                    actions.push(YouTubeAction::Status(self.seo_note.clone(), false));
                 }
                 YtEvent::UploadFinished(res) => {
                     self.uploading = false;
@@ -437,6 +480,179 @@ impl YouTubeUi {
                     );
                     ui.add_space(6.0);
 
+                    // Category, Visibility & Game Selector (top of Step 2 so Game informs Title & Tags)
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Category:").strong());
+                        let cat_label = YOUTUBE_CATEGORIES
+                            .iter()
+                            .find(|(id, _)| *id == config.youtube_default_category)
+                            .map(|(_, l)| *l)
+                            .unwrap_or("Gaming");
+                        let mut cfg_changed = false;
+                        egui::ComboBox::from_id_salt("yt_category_combo")
+                            .selected_text(cat_label)
+                            .width(165.0)
+                            .show_ui(ui, |ui| {
+                                for (id, label) in YOUTUBE_CATEGORIES {
+                                    if ui
+                                        .selectable_value(
+                                            &mut config.youtube_default_category,
+                                            (*id).to_string(),
+                                            *label,
+                                        )
+                                        .changed()
+                                    {
+                                        cfg_changed = true;
+                                    }
+                                }
+                            });
+
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("Visibility:").strong());
+                        let priv_label = YOUTUBE_PRIVACIES
+                            .iter()
+                            .find(|(id, _)| *id == config.youtube_default_privacy)
+                            .map(|(_, l)| *l)
+                            .unwrap_or("Private");
+                        egui::ComboBox::from_id_salt("yt_privacy_combo")
+                            .selected_text(priv_label)
+                            .width(260.0)
+                            .show_ui(ui, |ui| {
+                                for (id, label) in YOUTUBE_PRIVACIES {
+                                    if ui
+                                        .selectable_value(
+                                            &mut config.youtube_default_privacy,
+                                            (*id).to_string(),
+                                            *label,
+                                        )
+                                        .changed()
+                                    {
+                                        cfg_changed = true;
+                                    }
+                                }
+                            });
+                        if cfg_changed {
+                            config.save();
+                            actions.push(YouTubeAction::ConfigChanged);
+                        }
+                    });
+
+                    // Game Selector whenever Category is Gaming ("20")
+                    if config.youtube_default_category == "20" {
+                        ui.add_space(6.0);
+                        let mut game_changed = false;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Game:").strong().color(ACCENT));
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut config.youtube_game)
+                                        .desired_width(240.0)
+                                        .hint_text("Type any game title..."),
+                                )
+                                .changed()
+                            {
+                                game_changed = true;
+                            }
+                            if !config.youtube_game.trim().is_empty() && ui.small_button("Clear").clicked() {
+                                config.youtube_game.clear();
+                                game_changed = true;
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Quick pick:").size(11.0).color(TEXT_MUTED));
+                            for preset in POPULAR_GAME_PRESETS {
+                                let selected = config.youtube_game.eq_ignore_ascii_case(preset);
+                                if ui.selectable_label(selected, RichText::new(*preset).size(11.0)).clicked() {
+                                    config.youtube_game = (*preset).to_string();
+                                    game_changed = true;
+                                }
+                            }
+                        });
+                        ui.label(
+                            RichText::new("Note: YouTube's public API doesn't expose Studio's game-entity picker directly — ClipFarm uses this game name to craft your titles, descriptions, hashtags, and SEO tags.")
+                                .size(11.0)
+                                .color(TEXT_MUTED),
+                        );
+                        if game_changed {
+                            config.save();
+                            actions.push(YouTubeAction::ConfigChanged);
+                        }
+                    }
+
+                    ui.add_space(8.0);
+
+                    // One-click Game-Aware Title & SEO Tag Generator
+                    ui.horizontal_wrapped(|ui| {
+                        let gen_btn = egui::Button::new(
+                            RichText::new(if self.seo_busy {
+                                "Generating Titles & Tags..."
+                            } else {
+                                "Generate Titles & Tags"
+                            })
+                            .strong()
+                            .color(Color32::BLACK),
+                        )
+                        .fill(COLOR_AI)
+                        .corner_radius(egui::CornerRadius::same(6));
+                        if ui.add_enabled(!self.seo_busy, gen_btn).clicked() {
+                            self.seo_busy = true;
+                            self.seo_note.clear();
+                            let ollama_url = config.ollama_url.clone();
+                            let model = config.ollama_model.clone();
+                            let ai_enabled = config.ai_enabled && !cfg!(test);
+                            let game = config.youtube_game.clone();
+                            let fname = self
+                                .video_path
+                                .as_ref()
+                                .and_then(|p| p.file_name())
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let is_short = self.is_short;
+                            let vibe = config.ai_vibe_hint.clone();
+                            let res_hint = match config.output_preset {
+                                crate::config::OutputPreset::YouTube4K => "4K".to_string(),
+                                crate::config::OutputPreset::YouTube1080p => "1080p".to_string(),
+                                crate::config::OutputPreset::Original => String::new(),
+                            };
+                            let tx = self.tx.clone();
+                            std::thread::spawn(move || {
+                                let seo = generate_seo_with_fallback(
+                                    &ollama_url,
+                                    &model,
+                                    ai_enabled,
+                                    &game,
+                                    &fname,
+                                    is_short,
+                                    &vibe,
+                                    &res_hint,
+                                );
+                                let _ = tx.send(YtEvent::SeoFinished(seo));
+                            });
+                        }
+                        if !self.seo_note.is_empty() && !self.seo_busy {
+                            ui.label(RichText::new(&self.seo_note).size(11.5).color(COLOR_OK));
+                        } else if !self.seo_busy {
+                            ui.label(
+                                RichText::new("Creates 4 click-worthy titles + game-aware 500-char SEO tags (uses local Ollama when on, smart generator otherwise)")
+                                    .size(11.5)
+                                    .color(TEXT_MUTED),
+                            );
+                        }
+                    });
+                    if self.seo_busy {
+                        ui.add_space(4.0);
+                        studio_progress_bar(
+                            ui,
+                            "yt_seo_gen",
+                            None,
+                            "Generating game-aware titles & SEO tags...",
+                            if config.ai_enabled { "Ollama AI" } else { "Smart SEO" },
+                        );
+                    }
+
+                    ui.add_space(6.0);
+
                     // Title row
                     let title_len = self.title.chars().count();
                     ui.horizontal(|ui| {
@@ -466,6 +682,30 @@ impl YouTubeUi {
                             .desired_width(f32::INFINITY)
                             .hint_text("Enter your YouTube video title..."),
                     );
+
+                    if !self.suggested_titles.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Title picks (click to use):")
+                                .size(11.0)
+                                .color(TEXT_MUTED),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            for pick in &self.suggested_titles {
+                                let active = self.title == *pick;
+                                let btn = egui::Button::new(
+                                    RichText::new(pick)
+                                        .size(11.5)
+                                        .color(if active { Color32::BLACK } else { TEXT_MAIN }),
+                                )
+                                .fill(if active { ACCENT } else { crate::theme::CARD_BG_ALT })
+                                .corner_radius(egui::CornerRadius::same(6));
+                                if ui.add(btn).clicked() {
+                                    self.title = pick.clone();
+                                }
+                            }
+                        });
+                    }
 
                     ui.add_space(6.0);
 
@@ -549,62 +789,6 @@ impl YouTubeUi {
 
                     ui.add_space(6.0);
 
-                    // Category & Privacy row
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Category:").strong());
-                        let cat_label = YOUTUBE_CATEGORIES
-                            .iter()
-                            .find(|(id, _)| *id == config.youtube_default_category)
-                            .map(|(_, l)| *l)
-                            .unwrap_or("Gaming");
-                        let mut cfg_changed = false;
-                        egui::ComboBox::from_id_salt("yt_category_combo")
-                            .selected_text(cat_label)
-                            .width(170.0)
-                            .show_ui(ui, |ui| {
-                                for (id, label) in YOUTUBE_CATEGORIES {
-                                    if ui
-                                        .selectable_value(
-                                            &mut config.youtube_default_category,
-                                            (*id).to_string(),
-                                            *label,
-                                        )
-                                        .changed()
-                                    {
-                                        cfg_changed = true;
-                                    }
-                                }
-                            });
-
-                        ui.add_space(12.0);
-                        ui.label(RichText::new("Visibility:").strong());
-                        let priv_label = YOUTUBE_PRIVACIES
-                            .iter()
-                            .find(|(id, _)| *id == config.youtube_default_privacy)
-                            .map(|(_, l)| *l)
-                            .unwrap_or("Private");
-                        egui::ComboBox::from_id_salt("yt_privacy_combo")
-                            .selected_text(priv_label)
-                            .width(290.0)
-                            .show_ui(ui, |ui| {
-                                for (id, label) in YOUTUBE_PRIVACIES {
-                                    if ui
-                                        .selectable_value(
-                                            &mut config.youtube_default_privacy,
-                                            (*id).to_string(),
-                                            *label,
-                                        )
-                                        .changed()
-                                    {
-                                        cfg_changed = true;
-                                    }
-                                }
-                            });
-                        if cfg_changed {
-                            config.save();
-                            actions.push(YouTubeAction::ConfigChanged);
-                        }
-                    });
                 });
 
                 ui.add_space(8.0);
@@ -698,36 +882,57 @@ impl YouTubeUi {
 
                     ui.add_space(6.0);
 
-                    // OAuth credentials + Sign In / Sign Out
+                    // OAuth credentials (ALWAYS masked — safe on stream/screenshots; never revealable)
                     let mut creds_changed = false;
-                    ui.horizontal(|ui| {
+                    let has_cid = !config.youtube_client_id.trim().is_empty();
+                    let has_csec = !config.youtube_client_secret.trim().is_empty();
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("Client ID:").size(12.0));
                         if ui
                             .add(
                                 egui::TextEdit::singleline(&mut config.youtube_client_id)
-                                    .desired_width(340.0)
-                                    .hint_text("xxxx.apps.googleusercontent.com"),
+                                    .password(true)
+                                    .desired_width(300.0)
+                                    .hint_text("Paste Google OAuth Client ID (masked)"),
                             )
                             .changed()
                         {
                             creds_changed = true;
                         }
+                        if has_cid {
+                            pill(ui, "Saved", COLOR_OK);
+                            if ui.small_button("Clear").clicked() {
+                                config.youtube_client_id.clear();
+                                creds_changed = true;
+                            }
+                        }
                     });
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("Client Secret:").size(12.0));
                         if ui
                             .add(
                                 egui::TextEdit::singleline(&mut config.youtube_client_secret)
-                                    .password(!self.show_client_secret)
+                                    .password(true)
                                     .desired_width(280.0)
-                                    .hint_text("GOCSPX-..."),
+                                    .hint_text("Paste Google OAuth Client Secret (masked)"),
                             )
                             .changed()
                         {
                             creds_changed = true;
                         }
-                        ui.checkbox(&mut self.show_client_secret, "Show");
+                        if has_csec {
+                            pill(ui, "Saved", COLOR_OK);
+                            if ui.small_button("Clear").clicked() {
+                                config.youtube_client_secret.clear();
+                                creds_changed = true;
+                            }
+                        }
                     });
+                    ui.label(
+                        RichText::new("Credentials are always masked on screen and stored only in your local config.")
+                            .size(11.0)
+                            .color(TEXT_MUTED),
+                    );
                     if creds_changed {
                         config.save();
                         actions.push(YouTubeAction::ConfigChanged);
@@ -798,33 +1003,43 @@ impl YouTubeUi {
 
                     // Upload CTA & progress
                     if self.uploading {
-                        let frac = if self.upload_total_bytes > 0 {
-                            (self.upload_bytes_sent as f32 / self.upload_total_bytes as f32)
-                                .clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        };
+                        let frac = self.upload_fraction.clamp(0.0, 1.0);
+                        let pct = (frac * 100.0).round() as u32;
                         let speed_mb = self.upload_speed_bps / (1024.0 * 1024.0);
-                        let progress_text = if self.upload_total_bytes > 0 {
-                            format!(
-                                "{} — {} / {} ({:.1} MB/s)",
-                                self.upload_stage,
-                                human_size(self.upload_bytes_sent),
-                                human_size(self.upload_total_bytes),
-                                speed_mb
-                            )
+                        let eta_str = self
+                            .upload_eta_secs
+                            .map(format_eta)
+                            .filter(|s| !s.is_empty());
+                        let detail_right = if self.upload_total_bytes > 0 {
+                            let mut parts = vec![
+                                format!("{pct}%"),
+                                format!(
+                                    "{} / {}",
+                                    human_size(self.upload_bytes_sent),
+                                    human_size(self.upload_total_bytes)
+                                ),
+                            ];
+                            if speed_mb >= 0.05 {
+                                parts.push(format!("{speed_mb:.1} MB/s"));
+                            }
+                            if let Some(eta) = eta_str {
+                                parts.push(format!("ETA {eta}"));
+                            }
+                            parts.join(" · ")
                         } else {
-                            self.upload_stage.clone()
+                            format!("{pct}%")
                         };
-                        ui.add(
-                            egui::ProgressBar::new(frac)
-                                .text(progress_text)
-                                .desired_width(f32::INFINITY),
+                        studio_progress_bar(
+                            ui,
+                            "yt_upload_progress",
+                            Some(frac),
+                            &self.upload_stage,
+                            &detail_right,
                         );
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                         if ui.button("Cancel Upload").clicked() {
                             self.upload_cancel.store(true, Ordering::Relaxed);
-                            self.upload_stage = "Cancelling after current chunk...".to_string();
+                            self.upload_stage = "Cancelling upload...".to_string();
                         }
                     } else {
                         let can_upload = connected
@@ -845,6 +1060,8 @@ impl YouTubeUi {
                                         .map(|m| m.len())
                                         .unwrap_or(0);
                                     self.upload_speed_bps = 0.0;
+                                    self.upload_fraction = 0.01;
+                                    self.upload_eta_secs = None;
                                     self.upload_stage = "Starting upload...".to_string();
                                     self.upload_cancel = Arc::new(AtomicBool::new(false));
 

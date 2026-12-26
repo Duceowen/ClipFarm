@@ -15,7 +15,8 @@ The bundled FFmpeg builds are the official static Windows "essentials" builds fr
 
 ## Features
 
-- **Clip Stitcher**: add clips, include or exclude them, reorder them, and export one video.
+- **Clip Stitcher & Companion 9:16 Short**: add clips, reorder them, and export your main video — optionally rendering a companion 9:16 Short directly from the raw clips at the same time with distinct hook-first pacing (AI-ordered when Ollama is enabled) and the exact same music track.
+- **Streamlined Video -> Thumbnail -> YouTube Pipeline**: freshly exported videos and saved thumbnails auto-sync across Thumbnail Maker and YouTube Upload with one-click next-step buttons, plus seamless Music Library <-> Stitcher & Shorts Remix integration.
 - **Auto-order** clips and **auto-trim dead areas** (silent or inactive stretches) automatically.
 - **Crossfade (xfade) transitions** between clips and an optional black-screen outro.
 - **Music beat-sync**: detects BPM and beats of background music and aligns cuts to the beat.

@@ -151,6 +151,15 @@ pub struct AppConfig {
     pub youtube_default_category: String,
     #[serde(default = "default_youtube_privacy")]
     pub youtube_default_privacy: String,
+    /// Optional game title used when Category is Gaming (20) to supercharge titles & SEO tags.
+    #[serde(default)]
+    pub youtube_game: String,
+    /// When enabled in Clip Stitcher, also render a companion 9:16 Short directly from raw clips.
+    #[serde(default)]
+    pub render_companion_short: bool,
+    /// Max duration in seconds for the companion 9:16 Short (default 120s).
+    #[serde(default = "default_companion_short_max_secs")]
+    pub companion_short_max_secs: u32,
 }
 
 pub fn default_youtube_category() -> String {
@@ -159,6 +168,10 @@ pub fn default_youtube_category() -> String {
 
 pub fn default_youtube_privacy() -> String {
     "private".to_string()
+}
+
+pub fn default_companion_short_max_secs() -> u32 {
+    120
 }
 
 pub fn default_music_volume() -> u8 {
@@ -208,6 +221,9 @@ impl Default for AppConfig {
             youtube_channel_name: String::new(),
             youtube_default_category: default_youtube_category(),
             youtube_default_privacy: default_youtube_privacy(),
+            youtube_game: String::new(),
+            render_companion_short: false,
+            companion_short_max_secs: default_companion_short_max_secs(),
         }
     }
 }
@@ -309,6 +325,7 @@ impl AppConfig {
                 if cfg.youtube_default_privacy.trim().is_empty() {
                     cfg.youtube_default_privacy = default_youtube_privacy();
                 }
+                cfg.companion_short_max_secs = cfg.companion_short_max_secs.clamp(15, 180);
                 return cfg;
             }
         }
