@@ -1858,6 +1858,132 @@ pub fn import_local_track(src: &Path, music_dir: &Path) -> Result<PathBuf, Strin
     Ok(dest)
 }
 
+
+/// Universal YouTube Studio Audio Library URL (redirects any logged-in creator to their Audio Library).
+pub const YOUTUBE_AUDIO_LIBRARY_URL: &str = "https://www.youtube.com/audiolibrary";
+
+/// Standard audio extensions accepted when importing tracks from Downloads.
+const DOWNLOADS_AUDIO_EXTS: &[&str] = &["mp3", "wav", "ogg", "flac", "m4a"];
+
+/// Locate the user's standard Downloads directory (`%USERPROFILE%\Downloads` or `~/Downloads`).
+pub fn user_downloads_dir() -> Option<PathBuf> {
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok()?;
+    let dl = PathBuf::from(home).join("Downloads");
+    if dl.is_dir() {
+        Some(dl)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DownloadsImportResult {
+    pub imported: Vec<PathBuf>,
+    pub skipped_existing: usize,
+    pub errors: Vec<String>,
+}
+
+/// Scan `source_dir` for audio files (.mp3, .wav, .ogg, .flac, .m4a), sorted newest-first,
+/// and copy any tracks not already present in `music_dir` (by filename, without overwriting).
+pub fn import_audio_from_dir(source_dir: &Path, music_dir: &Path) -> DownloadsImportResult {
+    let mut res = DownloadsImportResult::default();
+    if !source_dir.is_dir() {
+        res.errors.push(format!("Folder not found: {}", source_dir.display()));
+        return res;
+    }
+    if let Err(e) = std::fs::create_dir_all(music_dir) {
+        res.errors.push(format!("Could not create music folder: {e}"));
+        return res;
+    }
+
+    // Collect existing filenames (lowercased) in music_dir to skip duplicates cleanly
+    let mut existing: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Ok(entries) = std::fs::read_dir(music_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                    existing.insert(name.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+
+    // Gather candidate audio files from source_dir
+    let mut candidates: Vec<(PathBuf, SystemTime, String)> = Vec::new();
+    let Ok(entries) = std::fs::read_dir(source_dir) else {
+        res.errors.push(format!("Could not read folder: {}", source_dir.display()));
+        return res;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let ext = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !DOWNLOADS_AUDIO_EXTS.contains(&ext.as_str()) {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let fname = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("track")
+            .to_string();
+        candidates.push((p, mtime, fname));
+    }
+
+    // Newest first
+    candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+
+    for (src, _mtime, raw_name) in candidates {
+        let stem = safe_filename(
+            &src.file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "track".into()),
+        );
+        let ext = src
+            .extension()
+            .map(|s| s.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_else(|| "mp3".into());
+        let dest_name = format!("{stem}.{ext}");
+        let raw_lower = raw_name.to_ascii_lowercase();
+        let dest_lower = dest_name.to_ascii_lowercase();
+        if existing.contains(&raw_lower) || existing.contains(&dest_lower) {
+            res.skipped_existing += 1;
+            continue;
+        }
+        let dest = music_dir.join(&dest_name);
+        if dest.exists() {
+            res.skipped_existing += 1;
+            existing.insert(dest_lower);
+            continue;
+        }
+        match std::fs::copy(&src, &dest) {
+            Ok(_) => {
+                existing.insert(raw_lower);
+                existing.insert(dest_lower);
+                res.imported.push(dest);
+            }
+            Err(e) => {
+                res.errors.push(format!("Could not import {}: {e}", src.display()));
+            }
+        }
+    }
+
+    res
+}
+
 // ---------------------------------------------------------------- BPM cache
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

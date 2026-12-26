@@ -72,7 +72,7 @@ enum BgEvent {
         pct: f32,
         msg: String,
     },
-    StitchFinished(Result<(PathBuf, Option<PathBuf>, usize, Vec<String>), String>),
+    StitchFinished(Result<(PathBuf, Option<PathBuf>, usize, Vec<String>, String), String>),
     ThumbVideoLoaded {
         path: PathBuf,
         info: VideoInfo,
@@ -101,6 +101,7 @@ enum BgEvent {
         path: PathBuf,
         result: Result<crate::ollama::SuggestResult, String>,
     },
+    AiProgress(String),
     AiOpener(Result<crate::ollama::OpenerOutcome, String>),
     AiOrder(Result<crate::ollama::OrderOutcome, String>),
 }
@@ -485,13 +486,29 @@ impl ClipFarmApp {
         let vibe = self.config.ai_vibe_hint.clone();
         self.ai_opener_busy = true;
         self.ai_opener_err = false;
-        self.ai_opener_status = format!("Asking {model} to order clips... (finding each clip's peak moment)");
+        self.ai_opener_status = format!("AI scoring clips: 0 / {}...", clips.len());
         self.ai_opener_started = Some(std::time::Instant::now());
         let cancel = Arc::new(AtomicBool::new(false));
         self.ai_opener_cancel = cancel.clone();
         let tx = self.tx.clone();
+        let tx_prog = tx.clone();
         std::thread::spawn(move || {
-            let result = Self::ai_guard(|| crate::ollama::order_clips(&ff, fp.as_deref(), &clips, &url, &model, Some(&cancel), &vibe));
+            let cache_path = crate::ollama::ai_score_cache_path();
+            let result = Self::ai_guard(|| {
+                crate::ollama::order_clips_with_progress(
+                    &ff,
+                    fp.as_deref(),
+                    &clips,
+                    &url,
+                    &model,
+                    Some(&cancel),
+                    &vibe,
+                    &cache_path,
+                    |msg| {
+                        let _ = tx_prog.send(BgEvent::AiProgress(msg.to_string()));
+                    },
+                )
+            });
             let _ = tx.send(BgEvent::AiOrder(result));
         });
     }
@@ -918,6 +935,7 @@ impl ClipFarmApp {
                 vibe: self.config.ai_vibe_hint.clone(),
             }),
             kill_montage,
+            chapter_config: self.config.chapter_config(),
         };
 
         self.stitching = true;
@@ -940,6 +958,7 @@ impl ClipFarmApp {
                         sr.companion_short_path,
                         sr.archived_count,
                         sr.archive_problems,
+                        sr.chapters_text,
                     ))));
                 }
                 Err(e) => {
@@ -1158,7 +1177,7 @@ impl ClipFarmApp {
                 BgEvent::StitchFinished(res) => {
                     self.stitching = false;
                     match res {
-                        Ok((out_path, companion_short, archived, probs)) => {
+                        Ok((out_path, companion_short, archived, probs, chapters_text)) => {
                             self.stitch_progress = 1.0;
                             let mut msg = format!(
                                 "Saved: {}",
@@ -1200,6 +1219,9 @@ impl ClipFarmApp {
                                 .filter(|s| !s.trim().is_empty());
                             self.load_thumbnail_video(out_path.clone());
                             self.youtube.load_video(out_path, false, title, tags, credit);
+                            if !chapters_text.is_empty() {
+                                self.youtube.set_chapters(chapters_text);
+                            }
                         }
                         Err(e) => {
                             self.stitch_progress = 0.0;
@@ -1291,6 +1313,11 @@ impl ClipFarmApp {
                                 self.set_status("Ollama not detected — AI features off", false);
                             }
                         }
+                    }
+                }
+                BgEvent::AiProgress(msg) => {
+                    if self.ai_opener_busy {
+                        self.ai_opener_status = msg;
                     }
                 }
                 BgEvent::AiBestFrame { path, result } => {
@@ -1746,6 +1773,15 @@ impl ClipFarmApp {
                                     {
                                         self.probe_ollama(true);
                                     }
+                                    ui.end_row();
+
+                                    ui.label("");
+                                    ui.label(
+                                        RichText::new("Tip: On 16 GB GPUs, qwen3-vl:8b or gemma4:12b give sharper scene & HUD reading (default: qwen2.5vl:7b).")
+                                            .size(11.0)
+                                            .color(TEXT_MUTED),
+                                    );
+                                    ui.label("");
                                     ui.end_row();
 
                                     ui.label("Channel / Vibe hint:");
@@ -2265,6 +2301,158 @@ impl ClipFarmApp {
                                 "Uses distinct hook-first clip order directly from raw clips + shared music."
                             };
                             ui.label(RichText::new(note).size(11.0).color(TEXT_MUTED));
+                        }
+                    });
+
+                    ui.add_space(8.0);
+
+                    // Compact Auto YouTube Chapters preview & controls
+                    card_frame().show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            step_header(ui, 4, "Auto Chapters", "Clickable YouTube timestamps");
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let preview_clips: Vec<(PathBuf, f64)> = self
+                                    .clips
+                                    .iter()
+                                    .filter(|c| c.included)
+                                    .map(|c| {
+                                        let dur = if self.config.kill_montage_enabled {
+                                            let bpm = self.music_analysis.as_ref().map(|a| a.bpm);
+                                            crate::stitch::compute_beat_window_secs(bpm, self.config.kill_montage_beats)
+                                        } else if self.config.auto_trim_enabled {
+                                            c.trim_range
+                                                .map(|(s, e)| (e - s).max(0.2))
+                                                .or(c.duration)
+                                                .unwrap_or(10.0)
+                                        } else {
+                                            c.duration.unwrap_or(10.0)
+                                        };
+                                        (c.path.clone(), dur)
+                                    })
+                                    .collect();
+                                let use_xfade = !self.config.kill_montage_enabled
+                                    && self.config.transition.xfade_name().is_some();
+                                let (ch_entries, ch_total) = crate::chapters::compute_chapter_timestamps(
+                                    &preview_clips,
+                                    use_xfade,
+                                    self.config.transition_dur as f64,
+                                    &self.config.chapter_config(),
+                                );
+                                let ch_text = crate::chapters::format_chapters_text(&ch_entries, ch_total);
+                                if !ch_text.is_empty() && ui.small_button("Copy Chapters").clicked() {
+                                    ui.ctx().copy_text(ch_text);
+                                    self.set_status("Copied YouTube chapters to clipboard.", false);
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                        egui::ComboBox::from_id_salt("chapter_naming_mode_combo")
+                            .selected_text(self.config.chapter_naming_mode.label())
+                            .width(260.0)
+                            .show_ui(ui, |ui| {
+                                for m in crate::chapters::ChapterNamingMode::ALL {
+                                    if ui
+                                        .selectable_value(&mut self.config.chapter_naming_mode, m, m.label())
+                                        .changed()
+                                    {
+                                        self.config.save();
+                                    }
+                                }
+                            });
+                        ui.add_space(3.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Prefix:").size(11.5).color(TEXT_MUTED));
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.config.chapter_prefix)
+                                        .desired_width(110.0)
+                                        .hint_text("optional, e.g. CMDR"),
+                                )
+                                .changed()
+                            {
+                                self.config.save();
+                            }
+                            let is_cmdr = self.config.chapter_prefix.trim().eq_ignore_ascii_case("CMDR");
+                            let chip = egui::Button::new(
+                                RichText::new("CMDR ")
+                                    .size(11.0)
+                                    .color(if is_cmdr { Color32::BLACK } else { TEXT_MAIN }),
+                            )
+                            .fill(if is_cmdr { ACCENT } else { crate::theme::CARD_BG_ALT });
+                            if ui
+                                .add(chip)
+                                .on_hover_text("Toggle 'CMDR ' prefix before each chapter name")
+                                .clicked()
+                            {
+                                self.config.chapter_prefix = if is_cmdr {
+                                    String::new()
+                                } else {
+                                    "CMDR ".to_string()
+                                };
+                                self.config.save();
+                            }
+                        });
+                        if ui
+                            .checkbox(
+                                &mut self.config.chapter_include_location,
+                                "Include location in parentheses",
+                            )
+                            .changed()
+                        {
+                            self.config.save();
+                        }
+
+                        // Live preview of generated chapters
+                        let preview_clips: Vec<(PathBuf, f64)> = self
+                            .clips
+                            .iter()
+                            .filter(|c| c.included)
+                            .map(|c| {
+                                let dur = if self.config.kill_montage_enabled {
+                                    let bpm = self.music_analysis.as_ref().map(|a| a.bpm);
+                                    crate::stitch::compute_beat_window_secs(bpm, self.config.kill_montage_beats)
+                                } else if self.config.auto_trim_enabled {
+                                    c.trim_range
+                                        .map(|(s, e)| (e - s).max(0.2))
+                                        .or(c.duration)
+                                        .unwrap_or(10.0)
+                                } else {
+                                    c.duration.unwrap_or(10.0)
+                                };
+                                (c.path.clone(), dur)
+                            })
+                            .collect();
+                        let use_xfade = !self.config.kill_montage_enabled
+                            && self.config.transition.xfade_name().is_some();
+                        let (ch_entries, ch_total) = crate::chapters::compute_chapter_timestamps(
+                            &preview_clips,
+                            use_xfade,
+                            self.config.transition_dur as f64,
+                            &self.config.chapter_config(),
+                        );
+                        if !ch_entries.is_empty() {
+                            let ch_text = crate::chapters::format_chapters_text(&ch_entries, ch_total);
+                            ui.add_space(4.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt("stitcher_chapters_preview")
+                                .max_height(84.0)
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(&ch_text)
+                                            .size(11.0)
+                                            .monospace()
+                                            .color(TEXT_MAIN),
+                                    );
+                                });
+                            if crate::chapters::has_short_chapter_gap(&ch_entries, ch_total) {
+                                ui.label(
+                                    RichText::new(
+                                        "Clips under 10s won't show YouTube scrub-bar chapters, but every timestamp in the description is still clickable.",
+                                    )
+                                    .size(10.5)
+                                    .color(TEXT_MUTED),
+                                );
+                            }
                         }
                     });
 

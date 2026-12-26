@@ -2,10 +2,10 @@ use crate::audio::{analyze_music_file, BeatAnalysis};
 use crate::ffmpeg::{open_folder_in_explorer, probe_video, reveal_file_in_explorer};
 use crate::library::{fmt_dur, human_size};
 use crate::music::{
-    cache_lookup, cache_store, download_track, import_local_track, license_badge,
+    cache_lookup, cache_store, download_track, import_audio_from_dir, import_local_track, license_badge,
     license_needs_credit, license_youtube_safe, load_bpm_cache, save_bpm_cache, scan_library,
     fmt_mss, live_filter_curated, parse_duration_input, search_music_with, sidecar_path,
-    source_tier_label, BpmCache,
+    source_tier_label, user_downloads_dir, BpmCache, YOUTUBE_AUDIO_LIBRARY_URL,
     DurationInput, LibraryTrack, LengthMode, LicenseFilter, OnlineTrack,
     PreviewPlayer, SearchOutcome, ACTION_PRESETS, DEFAULT_PRESET, MusicSource, SearchOptions,
 };
@@ -864,7 +864,7 @@ impl MusicUi {
         });
 
         ui.separator();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(format!("Local Library ({})  {}", self.library.len(), music_dir.display()))
                     .strong()
@@ -890,6 +890,56 @@ impl MusicUi {
                         actions.push(MusicAction::Status(format!("Imported {n} track(s)."), false));
                     }
                     self.refresh_library(music_dir, ffprobe.clone(), ffmpeg.clone());
+                }
+            }
+            if ui
+                .button("Open YouTube Audio Library")
+                .on_hover_text("Opens YouTube Studio Audio Library in your browser. Download MP3s there, then click 'Import from Downloads' to pull them straight into your library.")
+                .clicked()
+            {
+                crate::youtube::open_url_in_browser(YOUTUBE_AUDIO_LIBRARY_URL);
+                actions.push(MusicAction::Status(
+                    "Opened YouTube Audio Library in browser — download tracks, then click 'Import from Downloads'.".to_string(),
+                    false,
+                ));
+            }
+            if ui
+                .button("Import from Downloads")
+                .on_hover_text("Scans your Downloads folder for new audio files (.mp3, .wav, .ogg, .flac, .m4a), copies them into your Music Library, and analyzes BPM.")
+                .clicked()
+            {
+                match user_downloads_dir() {
+                    Some(dl_dir) => {
+                        let res = import_audio_from_dir(&dl_dir, music_dir);
+                        for err in &res.errors {
+                            actions.push(MusicAction::Status(err.clone(), true));
+                        }
+                        if !res.imported.is_empty() {
+                            let n = res.imported.len();
+                            let plural = if n == 1 { "track" } else { "tracks" };
+                            actions.push(MusicAction::Status(
+                                format!("Imported {n} {plural} from Downloads into your Music Library."),
+                                false,
+                            ));
+                            self.refresh_library(music_dir, ffprobe.clone(), ffmpeg.clone());
+                        } else if res.errors.is_empty() {
+                            let msg = if res.skipped_existing > 0 {
+                                format!(
+                                    "No new audio files found in Downloads ({} already in library).",
+                                    res.skipped_existing
+                                )
+                            } else {
+                                "No new audio files found in Downloads.".to_string()
+                            };
+                            actions.push(MusicAction::Status(msg, false));
+                        }
+                    }
+                    None => {
+                        actions.push(MusicAction::Status(
+                            "Could not locate your Downloads folder.".to_string(),
+                            true,
+                        ));
+                    }
                 }
             }
             if ui.button("Open Music Folder").clicked() {

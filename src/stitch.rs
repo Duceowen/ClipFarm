@@ -150,6 +150,7 @@ pub struct StitchJob {
     pub companion_short_max_secs: u32,
     pub companion_short_ai: Option<CompanionShortAiConfig>,
     pub kill_montage: Option<KillMontageConfig>,
+    pub chapter_config: crate::chapters::ChapterConfig,
 }
 
 #[derive(Debug, Clone)]
@@ -158,6 +159,7 @@ pub struct StitchResult {
     pub companion_short_path: Option<PathBuf>,
     pub archived_count: usize,
     pub archive_problems: Vec<String>,
+    pub chapters_text: String,
 }
 
 fn even(n: u32) -> u32 {
@@ -984,11 +986,29 @@ where
         (0, Vec::new())
     };
 
+    // Compute exact YouTube chapter timestamps and save a .chapters.txt sidecar beside the output.
+    let chapter_clips: Vec<(PathBuf, f64)> = infos
+        .iter()
+        .map(|(p, _info, _start, dur)| (p.clone(), *dur))
+        .collect();
+    let use_xfade = effective_transition.xfade_name().is_some();
+    let (chapter_entries, chapters_total_dur) = crate::chapters::compute_chapter_timestamps(
+        &chapter_clips,
+        use_xfade,
+        job.transition_dur,
+        &job.chapter_config,
+    );
+    let chapters_text = crate::chapters::format_chapters_text(&chapter_entries, chapters_total_dur);
+    if !chapters_text.is_empty() {
+        let _ = crate::chapters::save_chapters_sidecar(&out_path, &chapters_text);
+    }
+
     on_progress(1.0, "Done!");
     Ok(StitchResult {
         output_path: out_path,
         companion_short_path,
         archived_count,
         archive_problems,
+        chapters_text,
     })
 }

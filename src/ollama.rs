@@ -6,7 +6,9 @@
 
 use image::imageops::{self, FilterType};
 use image::{Rgba, RgbaImage};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -113,6 +115,7 @@ pub fn resolve_model(configured: &str, installed: &[String]) -> String {
 /// Hard cap on generated tokens for every AI call, so a model that loops
 /// (e.g. endless whitespace/newlines in JSON mode) can never run for minutes.
 pub const MAX_PREDICT_TOKENS: u32 = 320;
+pub const SCORE_PREDICT_TOKENS: u32 = 512;
 /// Context size requested per call. Plenty for a prompt + one image + 320 tokens,
 /// and avoids Ollama loading the model with a huge (e.g. 128k) context.
 pub const REQUEST_NUM_CTX: u32 = 8192;
@@ -137,11 +140,17 @@ pub const PICK_OPTS: GenOptions = GenOptions { temperature: 0.15, top_p: 0.9, se
 pub const SUGGEST_TEMPERATURE: f32 = 0.75;
 
 /// Builds the /api/generate request body (streaming, token-capped).
-pub fn build_generate_body_opts(model: &str, prompt: &str, images_b64: Vec<String>, opts: GenOptions) -> Value {
+pub fn build_generate_body_opts_tokens(
+    model: &str,
+    prompt: &str,
+    images_b64: Vec<String>,
+    opts: GenOptions,
+    num_predict: u32,
+) -> Value {
     let mut options = serde_json::json!({
         "temperature": opts.temperature,
         "top_p": opts.top_p,
-        "num_predict": MAX_PREDICT_TOKENS,
+        "num_predict": num_predict,
         "num_ctx": REQUEST_NUM_CTX
     });
     if let Some(seed) = opts.seed {
@@ -156,6 +165,10 @@ pub fn build_generate_body_opts(model: &str, prompt: &str, images_b64: Vec<Strin
         "keep_alive": "5m",
         "options": options
     })
+}
+
+pub fn build_generate_body_opts(model: &str, prompt: &str, images_b64: Vec<String>, opts: GenOptions) -> Value {
+    build_generate_body_opts_tokens(model, prompt, images_b64, opts, MAX_PREDICT_TOKENS)
 }
 
 pub fn build_generate_body(model: &str, prompt: &str, images_b64: Vec<String>) -> Value {
@@ -182,6 +195,19 @@ pub fn generate(
     cancel: Option<&AtomicBool>,
     opts: GenOptions,
 ) -> Result<String, String> {
+    generate_with_tokens(url, model, prompt, images_jpeg, timeout_secs, cancel, opts, MAX_PREDICT_TOKENS)
+}
+
+pub fn generate_with_tokens(
+    url: &str,
+    model: &str,
+    prompt: &str,
+    images_jpeg: &[&[u8]],
+    timeout_secs: u64,
+    cancel: Option<&AtomicBool>,
+    opts: GenOptions,
+    num_predict: u32,
+) -> Result<String, String> {
     use std::io::BufRead;
     if is_cancelled(cancel) {
         return Err("Cancelled.".to_string());
@@ -190,7 +216,7 @@ pub fn generate(
     let deadline = Duration::from_secs(timeout_secs);
     let full = format!("{}/api/generate", normalize_url(url));
     let imgs: Vec<String> = images_jpeg.iter().map(|b| base64_encode(b)).collect();
-    let body = build_generate_body_opts(model, prompt, imgs, opts);
+    let body = build_generate_body_opts_tokens(model, prompt, imgs, opts, num_predict);
     let mut resp = agent(timeout_secs)
         .post(&full)
         .send_json(&body)
@@ -1405,7 +1431,35 @@ pub fn pick_opener(
     let mut candidates = Vec::new();
     let mut names = Vec::new();
     let mut peak_times = Vec::new();
-    for (path, dur, trim) in clips.iter().take(8) {
+    // When there are more than 8 clips, pre-rank across the whole set using fast FFmpeg
+    // action scoring so a great opener at clip #25 isn't ignored.
+    let mut selected_indices: Vec<usize> = if clips.len() <= 8 {
+        (0..clips.len()).collect()
+    } else {
+        let mut quick_ranked: Vec<(usize, f32)> = Vec::with_capacity(clips.len());
+        for (idx, (path, dur, trim)) in clips.iter().enumerate() {
+            if is_cancelled(cancel) {
+                return Err("Cancelled.".to_string());
+            }
+            let d = dur
+                .or_else(|| ffprobe.and_then(|fp| crate::ffmpeg::probe_video(fp, path).ok().map(|i| i.duration)))
+                .unwrap_or(10.0);
+            let (s, e) = match trim {
+                Some((s, e)) if *e > *s => (*s, *e),
+                _ => (0.0, (d - 0.1).max(0.1)),
+            };
+            let mut best_sc = 0.0f32;
+            for (_ts, img) in sample_candidates(ffmpeg, path, s, e, 3, 2, cancel) {
+                best_sc = best_sc.max(action_score(&img));
+            }
+            quick_ranked.push((idx, best_sc));
+        }
+        quick_ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        quick_ranked.into_iter().take(8).map(|(i, _)| i).collect()
+    };
+    selected_indices.sort_unstable();
+    for idx in selected_indices {
+        let (path, dur, trim) = &clips[idx];
         if is_cancelled(cancel) {
             return Err("Cancelled.".to_string());
         }
@@ -1623,8 +1677,572 @@ pub struct OrderOutcome {
     pub raw: String,
 }
 
-/// Finds each clip's peak-action frame, builds one numbered contact sheet (up to 12 clips), and asks
-/// Ollama for a compilation order.
+// ---------------------------------------------------------------- Full-library batched + cached AI sorter
+
+/// Number of clips scored per 2x2 contact sheet (larger, sharper tiles for small vision models).
+pub const BATCH_SCORE_CLIPS: usize = 4;
+pub(crate) const SCORE_TILE_W: u32 = 512;
+pub(crate) const SCORE_TILE_H: u32 = 288;
+
+/// Cached per-clip vision score from Ollama.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ClipAiScore {
+    pub action_score: f32,
+    pub has_kill_or_explosion: bool,
+    pub visual_clarity: f32,
+    pub tag: String,
+}
+
+pub type AiScoreCache = HashMap<String, ClipAiScore>;
+
+/// Default path for the persistent AI score cache (next to `clipfarm_config.json`).
+pub fn ai_score_cache_path() -> PathBuf {
+    crate::config::config_file_path()
+        .parent()
+        .map(|p| p.join("clipfarm_ai_cache.json"))
+        .unwrap_or_else(|| PathBuf::from("clipfarm_ai_cache.json"))
+}
+
+/// Stable cache key incorporating canonical/raw path, file size, mtime, and Ollama model name.
+pub fn ai_cache_key(clip_path: &Path, size: u64, mtime_secs: u64, model: &str) -> String {
+    let path_str = std::fs::canonicalize(clip_path)
+        .unwrap_or_else(|_| clip_path.to_path_buf())
+        .to_string_lossy()
+        .to_string();
+    format!("{path_str}|{size}|{mtime_secs}|{}", model.trim())
+}
+
+/// Read file size and mtime (unix seconds) for cache invalidation.
+pub fn clip_file_meta(clip_path: &Path) -> (u64, u64) {
+    match std::fs::metadata(clip_path) {
+        Ok(m) => {
+            let size = m.len();
+            let mtime = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            (size, mtime)
+        }
+        Err(_) => (0, 0),
+    }
+}
+
+pub fn load_ai_score_cache(path: &Path) -> AiScoreCache {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_ai_score_cache(path: &Path, cache: &AiScoreCache) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let json = serde_json::to_string_pretty(cache).map_err(|e| e.to_string())?;
+    std::fs::write(path, json).map_err(|e| e.to_string())
+}
+
+/// Build a sharp 2x2 contact sheet (512x288 per tile, up to 4 clips) with crisp tile numbers 1..=4.
+pub fn build_contact_sheet_scoring_jpeg(frames: &[RgbaImage]) -> Result<Vec<u8>, String> {
+    let n = frames.len().clamp(1, BATCH_SCORE_CLIPS) as u32;
+    let cols = if n <= 1 { 1 } else { 2 };
+    let rows = (n + cols - 1) / cols;
+    let w = cols * SCORE_TILE_W + (cols + 1) * GAP;
+    let h = rows * SCORE_TILE_H + (rows + 1) * GAP;
+    let mut sheet = RgbaImage::from_pixel(w, h, Rgba([18, 18, 22, 255]));
+    for (i, f) in frames.iter().take(BATCH_SCORE_CLIPS).enumerate() {
+        let c = i as u32 % cols;
+        let r = i as u32 / cols;
+        let x = GAP + c * (SCORE_TILE_W + GAP);
+        let y = GAP + r * (SCORE_TILE_H + GAP);
+        let fitted = image::DynamicImage::ImageRgba8(f.clone())
+            .resize(SCORE_TILE_W, SCORE_TILE_H, FilterType::Triangle)
+            .to_rgba8();
+        let ox = x + (SCORE_TILE_W - fitted.width()) / 2;
+        let oy = y + (SCORE_TILE_H - fitted.height()) / 2;
+        imageops::overlay(&mut sheet, &fitted, ox as i64, oy as i64);
+        draw_badge(&mut sheet, x + 10, y + 10, i + 1);
+    }
+    encode_jpeg(&sheet, 85)
+}
+
+/// Concise, reliable batch-scoring prompt for 1..=4 sharp tiles.
+pub fn prompt_score_batch(count: usize, infos: &[String], vibe: &str) -> String {
+    let list = infos.join("\n");
+    format!(
+        "This image is a contact sheet of {count} numbered gaming clips (numbers 1 to {count} in the top-left of each tile).\nClips:\n{list}\n\nRate each clip from 1 to 10 for a fast-paced highlight montage:\n- action (1-10): combat intensity, explosions, hits, speed, dramatic moments (10 = huge explosion/kill, 1 = idle/menu/empty)\n- boom (true/false): true if there is a visible kill, explosion, impact flash, or climactic moment\n- clarity (1-10): how crisp, readable, and visually striking the frame is as a highlight\n- tag: 2-4 words describing what happens (e.g. \"close-range kill\", \"ship explosion\", \"chase\", \"quiet flight\")\n{}Reply with JSON only in this exact shape: {{\"scores\": [{{\"clip\": 1, \"action\": 8, \"boom\": true, \"clarity\": 9, \"tag\": \"ship explosion\"}}]}}",
+        vibe_clause(vibe)
+    )
+}
+
+fn parse_one_score_obj(obj: &serde_json::Map<String, Value>) -> Option<(Option<usize>, ClipAiScore)> {
+    let clip_idx = obj
+        .get("clip")
+        .or_else(|| obj.get("id"))
+        .or_else(|| obj.get("tile"))
+        .or_else(|| obj.get("index"))
+        .and_then(|v| {
+            v.as_u64()
+                .map(|n| n as usize)
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<usize>().ok()))
+        });
+    let action = obj
+        .get("action")
+        .or_else(|| obj.get("action_score"))
+        .or_else(|| obj.get("score"))
+        .and_then(|v| {
+            v.as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        })? as f32;
+    let clarity = obj
+        .get("clarity")
+        .or_else(|| obj.get("visual_clarity"))
+        .and_then(|v| {
+            v.as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        })
+        .unwrap_or(action as f64) as f32;
+    let boom = obj
+        .get("boom")
+        .or_else(|| obj.get("has_kill_or_explosion"))
+        .or_else(|| obj.get("explosion"))
+        .or_else(|| obj.get("kill"))
+        .and_then(|v| {
+            v.as_bool().or_else(|| {
+                v.as_str().map(|s| {
+                    let l = s.trim().to_ascii_lowercase();
+                    l == "true" || l == "yes" || l == "1"
+                })
+            })
+        })
+        .unwrap_or(action >= 8.0);
+    let tag = obj
+        .get("tag")
+        .or_else(|| obj.get("label"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(40)
+        .collect::<String>();
+
+    Some((
+        clip_idx,
+        ClipAiScore {
+            action_score: action.clamp(1.0, 10.0),
+            has_kill_or_explosion: boom,
+            visual_clarity: clarity.clamp(1.0, 10.0),
+            tag,
+        },
+    ))
+}
+
+/// Resiliently parse a batch-scoring response from Ollama (accepts either a bare JSON array
+/// `[{"clip": 1, ...}]` or an object `{"scores": [...]}`, stripping markdown fences and `<think>` blocks).
+pub fn parse_batch_scores(text: &str, batch_len: usize) -> Vec<Option<ClipAiScore>> {
+    let mut out: Vec<Option<ClipAiScore>> = vec![None; batch_len];
+    if batch_len == 0 {
+        return out;
+    }
+
+    // Strip <think>...</think> if a reasoning model emits one
+    let cleaned = if let Some(end) = text.rfind("</think>") {
+        &text[end + "</think>".len()..]
+    } else {
+        text
+    };
+    let trimmed = cleaned.trim();
+
+    // Try direct JSON parse first (array or object containing an array)
+    let mut items: Vec<&serde_json::Map<String, Value>> = Vec::new();
+    let parsed_val: Option<Value> = serde_json::from_str::<Value>(trimmed).ok().or_else(|| {
+        // Try extracting [...] or {...}
+        if let (Some(a), Some(b)) = (trimmed.find('['), trimmed.rfind(']')) {
+            if b > a {
+                if let Ok(v) = serde_json::from_str::<Value>(&trimmed[a..=b]) {
+                    return Some(v);
+                }
+            }
+        }
+        extract_json_object(trimmed)
+    });
+
+    if let Some(ref val) = parsed_val {
+        match val {
+            Value::Array(arr) => {
+                for v in arr {
+                    if let Some(obj) = v.as_object() {
+                        items.push(obj);
+                    }
+                }
+            }
+            Value::Object(map) => {
+                // Look for an array field like "scores", "clips", "results", or first array value
+                let arr_val = map
+                    .get("scores")
+                    .or_else(|| map.get("clips"))
+                    .or_else(|| map.get("results"))
+                    .or_else(|| map.values().find(|v| v.is_array()));
+                if let Some(Value::Array(arr)) = arr_val {
+                    for v in arr {
+                        if let Some(obj) = v.as_object() {
+                            items.push(obj);
+                        }
+                    }
+                } else if map.contains_key("action") || map.contains_key("action_score") {
+                    items.push(map);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for (pos, obj) in items.into_iter().enumerate() {
+        if let Some((clip_num, score)) = parse_one_score_obj(obj) {
+            let slot = match clip_num {
+                Some(n) if (1..=batch_len).contains(&n) => n - 1,
+                _ if pos < batch_len => pos,
+                _ => continue,
+            };
+            if out[slot].is_none() {
+                out[slot] = Some(score);
+            }
+        }
+    }
+    out
+}
+
+/// Fallback score derived from FFmpeg frame action_score when a tile or batch fails to parse.
+pub fn fallback_score_from_ffmpeg(ffmpeg_action: f32, max_ffmpeg: f32) -> ClipAiScore {
+    let norm = if max_ffmpeg > 1e-4 {
+        (ffmpeg_action / max_ffmpeg).clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let action = (2.0 + norm * 7.0).clamp(1.0, 10.0);
+    ClipAiScore {
+        action_score: action,
+        has_kill_or_explosion: norm >= 0.78,
+        visual_clarity: (4.0 + norm * 4.5).clamp(1.0, 10.0),
+        tag: "motion peak".to_string(),
+    }
+}
+
+/// Deterministic Montage Arc builder across ALL scored clips:
+/// - Position 0: strongest hook / high-clarity action clip
+/// - Final position: biggest explosion/kill finale clip
+/// - Middle: high-energy waves alternating intense kills with breather/chase clips
+/// Always returns a valid permutation of `0..scores.len()`.
+pub fn build_montage_arc(scores: &[(ClipAiScore, f32)]) -> Vec<usize> {
+    let n = scores.len();
+    if n <= 1 {
+        return (0..n).collect();
+    }
+
+    let max_ff = scores
+        .iter()
+        .map(|(_, ff)| *ff)
+        .fold(0.0f32, f32::max)
+        .max(1e-4);
+
+    let composite = |idx: usize| -> f32 {
+        let (ref ai, ff) = scores[idx];
+        let ff_norm = (ff / max_ff).clamp(0.0, 1.0) * 10.0;
+        let boom_bonus = if ai.has_kill_or_explosion { 1.5 } else { 0.0 };
+        let ai_part = (ai.action_score * 0.65 + ai.visual_clarity * 0.20 + boom_bonus).min(11.5);
+        ai_part * 0.75 + ff_norm * 0.25
+    };
+
+    let mut ranked: Vec<usize> = (0..n).collect();
+    ranked.sort_by(|&a, &b| {
+        composite(b)
+            .total_cmp(&composite(a))
+            .then_with(|| scores[b].0.has_kill_or_explosion.cmp(&scores[a].0.has_kill_or_explosion))
+            .then_with(|| scores[b].0.visual_clarity.total_cmp(&scores[a].0.visual_clarity))
+            .then_with(|| a.cmp(&b))
+    });
+
+    if n == 2 {
+        return ranked;
+    }
+
+    // Position 0: strongest overall hook (high action + clarity).
+    let hook = ranked[0];
+    // Final position: biggest explosion/kill clip among the remaining clips (or #2 overall).
+    let finale_pos = ranked[1..]
+        .iter()
+        .position(|&i| scores[i].0.has_kill_or_explosion)
+        .map(|p| p + 1)
+        .unwrap_or(1);
+    let finale = ranked.remove(finale_pos);
+    // Remove hook at index 0
+    ranked.remove(0);
+
+    // Remaining clips are sorted descending by energy.
+    // Split into high-energy peaks and mid-energy breathers and interleave them into waves
+    // that build energy toward the finale.
+    let mid_split = ranked.len() / 2;
+    let mut highs: Vec<usize> = ranked[..mid_split].to_vec();
+    let mut mids: Vec<usize> = ranked[mid_split..].to_vec();
+    // Reverse highs so the waves escalate toward the finale
+    highs.reverse();
+    // Reverse mids so slightly calmer breathers appear earlier
+    mids.reverse();
+
+    let mut out = Vec::with_capacity(n);
+    out.push(hook);
+    let max_len = highs.len().max(mids.len());
+    for i in 0..max_len {
+        if i < mids.len() {
+            out.push(mids[i]);
+        }
+        if i < highs.len() {
+            out.push(highs[i]);
+        }
+    }
+    out.push(finale);
+    out
+}
+
+/// Scores ALL included clips in 4-clip batches (2x2 sharp tiles) with persistent local caching,
+/// live progress reporting, cancel support between batches, and deterministic montage arc ordering.
+pub fn order_clips_with_progress<F>(
+    ffmpeg: &Path,
+    ffprobe: Option<&Path>,
+    clips: &[(PathBuf, Option<f64>, Option<(f64, f64)>)],
+    url: &str,
+    model: &str,
+    cancel: Option<&AtomicBool>,
+    vibe: &str,
+    cache_path: &Path,
+    mut on_progress: F,
+) -> Result<OrderOutcome, String>
+where
+    F: FnMut(&str),
+{
+    if clips.len() < 2 {
+        return Err("Need at least 2 included clips.".to_string());
+    }
+
+    let total = clips.len();
+    let mut cache = load_ai_score_cache(cache_path);
+    let candidates: Vec<PathBuf> = clips.iter().map(|(p, _, _)| p.clone()).collect();
+    let mut keys: Vec<String> = Vec::with_capacity(total);
+    let mut scores: Vec<Option<ClipAiScore>> = vec![None; total];
+    let mut ff_scores: Vec<f32> = vec![0.0; total];
+    let mut uncached_indices: Vec<usize> = Vec::new();
+
+    for (idx, (path, _, _)) in clips.iter().enumerate() {
+        let (size, mtime) = clip_file_meta(path);
+        let key = ai_cache_key(path, size, mtime, model);
+        if let Some(cached) = cache.get(&key) {
+            scores[idx] = Some(cached.clone());
+        } else {
+            uncached_indices.push(idx);
+        }
+        keys.push(key);
+    }
+
+    let cached_count = total - uncached_indices.len();
+    let mut newly_scored = 0usize;
+    let mut fallback_count = 0usize;
+    let mut last_raw = String::new();
+
+    if !uncached_indices.is_empty() {
+        // Extract peak-action frames for uncached clips and score in batches of 4
+        let mut batch_frames: Vec<RgbaImage> = Vec::with_capacity(BATCH_SCORE_CLIPS);
+        let mut batch_infos: Vec<String> = Vec::with_capacity(BATCH_SCORE_CLIPS);
+        let mut batch_indices: Vec<usize> = Vec::with_capacity(BATCH_SCORE_CLIPS);
+
+        let flush_batch = |batch_indices: &mut Vec<usize>,
+                           batch_frames: &mut Vec<RgbaImage>,
+                           batch_infos: &mut Vec<String>,
+                           scores: &mut [Option<ClipAiScore>],
+                           ff_scores: &[f32],
+                           cache: &mut AiScoreCache,
+                           keys: &[String],
+                           newly_scored: &mut usize,
+                           fallback_count: &mut usize,
+                           last_raw: &mut String,
+                           on_progress: &mut F|
+         -> Result<(), String> {
+            if batch_indices.is_empty() {
+                return Ok(());
+            }
+            if is_cancelled(cancel) {
+                return Err("Cancelled.".to_string());
+            }
+            let done_so_far = cached_count + *newly_scored + *fallback_count;
+            on_progress(&format!(
+                "AI scoring clips: {done_so_far} / {total} ({cached_count} cached)..."
+            ));
+            let sheet = build_contact_sheet_scoring_jpeg(batch_frames)?;
+            let prompt = prompt_score_batch(batch_frames.len(), batch_infos, vibe);
+            let max_ff = ff_scores.iter().copied().fold(0.0f32, f32::max).max(1e-4);
+
+            match generate_with_tokens(url, model, &prompt, &[&sheet], AI_TIMEOUT_SECS, cancel, ORDER_OPTS, SCORE_PREDICT_TOKENS) {
+                Ok(text) => {
+                    *last_raw = text.clone();
+                    let parsed = parse_batch_scores(&text, batch_indices.len());
+                    for (slot, &clip_idx) in batch_indices.iter().enumerate() {
+                        if let Some(sc) = parsed.get(slot).and_then(|o| o.clone()) {
+                            cache.insert(keys[clip_idx].clone(), sc.clone());
+                            scores[clip_idx] = Some(sc);
+                            *newly_scored += 1;
+                        } else {
+                            scores[clip_idx] =
+                                Some(fallback_score_from_ffmpeg(ff_scores[clip_idx], max_ff));
+                            *fallback_count += 1;
+                        }
+                    }
+                    let _ = save_ai_score_cache(cache_path, cache);
+                }
+                Err(e) if e == "Cancelled." => return Err(e),
+                Err(e) => {
+                    // If the very first batch fails to reach Ollama at all, surface the error
+                    // instead of silently falling back on every batch.
+                    if *newly_scored == 0 && cached_count == 0 && batch_indices.len() == uncached_indices.len() {
+                        return Err(e);
+                    }
+                    for &clip_idx in batch_indices.iter() {
+                        scores[clip_idx] =
+                            Some(fallback_score_from_ffmpeg(ff_scores[clip_idx], max_ff));
+                        *fallback_count += 1;
+                    }
+                }
+            }
+            batch_indices.clear();
+            batch_frames.clear();
+            batch_infos.clear();
+            Ok(())
+        };
+
+        for (pos, &clip_idx) in uncached_indices.iter().enumerate() {
+            if is_cancelled(cancel) {
+                return Err("Cancelled.".to_string());
+            }
+            let (path, dur, trim) = &clips[clip_idx];
+            let done_so_far = cached_count + newly_scored + fallback_count;
+            on_progress(&format!(
+                "AI scoring clips: {done_so_far} / {total} ({cached_count} cached) — scanning frame {}/{}...",
+                pos + 1,
+                uncached_indices.len()
+            ));
+
+            let d = dur
+                .or_else(|| ffprobe.and_then(|fp| crate::ffmpeg::probe_video(fp, path).ok().map(|i| i.duration)))
+                .unwrap_or(10.0);
+            let (s, e) = match trim {
+                Some((s, e)) if *e > *s => (*s, *e),
+                _ => (0.0, (d - 0.1).max(0.1)),
+            };
+            let span = (e - s).max(0.1);
+            let n_samples = ((span / 2.5).ceil() as usize).clamp(3, 8);
+            let mut best: Option<(f32, f64, RgbaImage)> = None;
+            for (ts, img) in sample_candidates(ffmpeg, path, s, e, n_samples, 3, cancel) {
+                let sc = action_score(&img);
+                if best.as_ref().map(|b| sc > b.0).unwrap_or(true) {
+                    best = Some((sc, ts, img));
+                }
+            }
+            let (ff_sc, img) = match best {
+                Some((sc, ts, img)) => {
+                    let hi = crate::ffmpeg::grab_frame_png(ffmpeg, path, ts, Some(SCORE_TILE_W))
+                        .ok()
+                        .and_then(|p| crate::thumbnail::decode_png_rgba(&p).ok())
+                        .unwrap_or(img);
+                    (sc, hi)
+                }
+                None => {
+                    let ts = s + span * 0.5;
+                    let img = crate::ffmpeg::grab_frame_png(ffmpeg, path, ts, Some(SCORE_TILE_W))
+                        .ok()
+                        .and_then(|p| crate::thumbnail::decode_png_rgba(&p).ok())
+                        .unwrap_or_else(|| RgbaImage::from_pixel(SCORE_TILE_W, SCORE_TILE_H, Rgba([0, 0, 0, 255])));
+                    (action_score(&img), img)
+                }
+            };
+            ff_scores[clip_idx] = ff_sc;
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("clip")
+                .to_string();
+            batch_infos.push(format!("{}: \"{}\" ({:.0}s)", batch_frames.len() + 1, name, span));
+            batch_frames.push(img);
+            batch_indices.push(clip_idx);
+
+            if batch_frames.len() >= BATCH_SCORE_CLIPS {
+                flush_batch(
+                    &mut batch_indices,
+                    &mut batch_frames,
+                    &mut batch_infos,
+                    &mut scores,
+                    &ff_scores,
+                    &mut cache,
+                    &keys,
+                    &mut newly_scored,
+                    &mut fallback_count,
+                    &mut last_raw,
+                    &mut on_progress,
+                )?;
+            }
+        }
+
+        flush_batch(
+            &mut batch_indices,
+            &mut batch_frames,
+            &mut batch_infos,
+            &mut scores,
+            &ff_scores,
+            &mut cache,
+            &keys,
+            &mut newly_scored,
+            &mut fallback_count,
+            &mut last_raw,
+            &mut on_progress,
+        )?;
+    }
+
+    on_progress(&format!(
+        "AI scoring clips: {total} / {total} ({cached_count} cached) — building montage arc..."
+    ));
+
+    let max_ff = ff_scores.iter().copied().fold(0.0f32, f32::max).max(1e-4);
+    let combined: Vec<(ClipAiScore, f32)> = scores
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| {
+            (
+                s.unwrap_or_else(|| fallback_score_from_ffmpeg(ff_scores[i], max_ff)),
+                ff_scores[i],
+            )
+        })
+        .collect();
+
+    let order = build_montage_arc(&combined);
+    let reason = if fallback_count > 0 {
+        format!(
+            "Ordered all {total} clips ({newly_scored} newly scored, {cached_count} cached, {fallback_count} motion fallback): strongest hook first, high-energy pacing, biggest explosion finale."
+        )
+    } else {
+        format!(
+            "Ordered all {total} clips ({newly_scored} newly scored, {cached_count} cached): strongest hook first, high-energy pacing, biggest explosion finale."
+        )
+    };
+
+    Ok(OrderOutcome {
+        candidates,
+        order,
+        reason,
+        repaired: fallback_count > 0,
+        raw: last_raw,
+    })
+}
+
+/// Scores ALL included clips in 4-clip batches with persistent caching and builds a full montage arc.
 pub fn order_clips(
     ffmpeg: &Path,
     ffprobe: Option<&Path>,
@@ -1634,64 +2252,8 @@ pub fn order_clips(
     cancel: Option<&AtomicBool>,
     vibe: &str,
 ) -> Result<OrderOutcome, String> {
-    let mut frames = Vec::new();
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    let mut infos = Vec::new();
-    for (path, dur, trim) in clips.iter().take(MAX_ORDER_CLIPS) {
-        if is_cancelled(cancel) {
-            return Err("Cancelled.".to_string());
-        }
-        let d = dur
-            .or_else(|| ffprobe.and_then(|fp| crate::ffmpeg::probe_video(fp, path).ok().map(|i| i.duration)))
-            .unwrap_or(10.0);
-        let (s, e) = match trim {
-            Some((s, e)) if *e > *s => (*s, *e),
-            _ => (0.0, (d - 0.1).max(0.1)),
-        };
-        let span = (e - s).max(0.1);
-        let n = ((span / 2.0).ceil() as usize).clamp(4, 12);
-        let mut best: Option<(f32, f64, RgbaImage)> = None;
-        for (ts, img) in sample_candidates(ffmpeg, path, s, e, n, 3, cancel) {
-            let sc = action_score(&img);
-            if best.as_ref().map(|b| sc > b.0).unwrap_or(true) {
-                best = Some((sc, ts, img));
-            }
-        }
-        let img = match best {
-            Some((_, ts, img)) => crate::ffmpeg::grab_frame_png(ffmpeg, path, ts, Some(TILE_W))
-                .ok()
-                .and_then(|p| crate::thumbnail::decode_png_rgba(&p).ok())
-                .unwrap_or(img),
-            None => {
-                let ts = s + span * 0.5;
-                match crate::ffmpeg::grab_frame_png(ffmpeg, path, ts, Some(TILE_W))
-                    .ok()
-                    .and_then(|p| crate::thumbnail::decode_png_rgba(&p).ok())
-                {
-                    Some(img) => img,
-                    None => RgbaImage::from_pixel(TILE_W, TILE_H, Rgba([0, 0, 0, 255])),
-                }
-            }
-        };
-        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("clip").to_string();
-        infos.push(format!("{}: \"{}\" ({:.0}s)", frames.len() + 1, name, span));
-        frames.push(img);
-        candidates.push(path.clone());
-    }
-    if frames.len() < 2 {
-        return Err("Need at least 2 included clips.".to_string());
-    }
-    let sheet = build_contact_sheet_wide_jpeg(&frames)?;
-    let prompt = prompt_order_clips(frames.len(), &infos, vibe);
-    let text = generate(url, model, &prompt, &[&sheet], AI_TIMEOUT_SECS, cancel, ORDER_OPTS)?;
-    let parsed = parse_clip_order(&text, frames.len())?;
-    Ok(OrderOutcome {
-        candidates,
-        order: parsed.order,
-        reason: parsed.reason,
-        repaired: parsed.repaired,
-        raw: text,
-    })
+    let cache_path = ai_score_cache_path();
+    order_clips_with_progress(ffmpeg, ffprobe, clips, url, model, cancel, vibe, &cache_path, |_| {})
 }
 
 /// Applies a new order of candidate clips to the clip list. Only the list slots currently holding

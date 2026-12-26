@@ -46,6 +46,8 @@ pub struct YouTubeUi {
     // Metadata
     title: String,
     description: String,
+    chapters: String,
+    include_chapters: bool,
     tags_csv: String,
     music_credit: String,
     is_short: bool,
@@ -84,6 +86,8 @@ impl YouTubeUi {
             thumbnail_path: None,
             title: String::new(),
             description: String::new(),
+            chapters: String::new(),
+            include_chapters: true,
             tags_csv: String::new(),
             music_credit: String::new(),
             is_short: false,
@@ -143,15 +147,35 @@ impl YouTubeUi {
                 .and_then(|s| s.to_str())
                 .map(|s| s.to_ascii_lowercase().contains("short"))
                 .unwrap_or(false);
+        self.chapters = if self.is_short {
+            String::new()
+        } else {
+            crate::chapters::load_chapters_sidecar(&video_path).unwrap_or_default()
+        };
         self.video_path = Some(video_path);
         self.upload_error = None;
         self.last_success = None;
     }
 
+    /// Explicitly set chapters text (e.g. immediately after stitching).
+    pub fn set_chapters(&mut self, chapters: String) {
+        if !chapters.trim().is_empty() {
+            self.chapters = chapters;
+        }
+    }
+
+    fn effective_description(&self) -> String {
+        crate::chapters::merge_description_with_chapters(
+            &self.description,
+            &self.chapters,
+            self.include_chapters && !self.is_short,
+        )
+    }
+
     fn current_metadata(&self, config: &AppConfig) -> UploadMetadata {
         UploadMetadata {
             title: self.title.clone(),
-            description: self.description.clone(),
+            description: self.effective_description(),
             tags_csv: self.tags_csv.clone(),
             category_id: config.youtube_default_category.clone(),
             privacy_status: config.youtube_default_privacy.clone(),
@@ -714,8 +738,9 @@ impl YouTubeUi {
                         ui.label(RichText::new("Description").strong());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("Copy Description").clicked() {
+                                let merged_desc = self.effective_description();
                                 let full_desc = format_description(
-                                    &self.description,
+                                    &merged_desc,
                                     &self.music_credit,
                                     self.is_short,
                                     &self.title,
@@ -734,6 +759,44 @@ impl YouTubeUi {
                             .desired_rows(4)
                             .hint_text("Write your video description... (music credit & #Shorts are appended automatically)"),
                     );
+
+                    if !self.is_short {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.checkbox(
+                                &mut self.include_chapters,
+                                RichText::new("Include Chapters in Description").strong(),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if !self.chapters.trim().is_empty()
+                                    && ui.small_button("Copy Chapters").clicked()
+                                {
+                                    ctx.copy_text(self.chapters.clone());
+                                    actions.push(YouTubeAction::Status(
+                                        "Copied chapters to clipboard.".to_string(),
+                                        false,
+                                    ));
+                                }
+                            });
+                        });
+                        if self.include_chapters || !self.chapters.trim().is_empty() {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut self.chapters)
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(3)
+                                    .hint_text("0:00 Clip 1\n0:14 Clip 2 (auto-filled from Clip Stitcher or .chapters.txt)"),
+                            );
+                            if crate::chapters::chapters_text_has_short_gap(&self.chapters) {
+                                ui.label(
+                                    RichText::new(
+                                        "Clips under 10s won't show YouTube scrub-bar chapters, but every timestamp in the description is still clickable.",
+                                    )
+                                    .size(11.0)
+                                    .color(TEXT_MUTED),
+                                );
+                            }
+                        }
+                    }
 
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {

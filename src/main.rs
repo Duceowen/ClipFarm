@@ -2,6 +2,7 @@
 
 mod app;
 mod audio;
+mod chapters;
 mod config;
 mod ffmpeg;
 mod library;

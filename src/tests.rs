@@ -427,6 +427,7 @@ mod tests {
             move_to_archive: false,
             output_label: "unit_stitch".to_string(),
             kill_montage: None,
+            chapter_config: Default::default(),
         };
 
         let res = run_stitch(&job, |_pct, _msg| {}).expect("run_stitch failed");
@@ -2093,6 +2094,7 @@ mod v030_tests {
                 beats_per_cut: 8,
                 known_bpm: Some(128.0),
             }),
+            chapter_config: Default::default(),
         };
         assert!(!job.move_to_archive);
         assert_eq!(job.kill_montage.as_ref().unwrap().beats_per_cut, 8);
@@ -2476,3 +2478,262 @@ mod clean_music_sources_tests {
     }
 }
 
+
+#[cfg(test)]
+mod v050_feature_tests {
+    use crate::chapters::{
+        chapters_sidecar_path, chapters_text_has_short_gap, compute_chapter_timestamps,
+        format_chapters_text, format_timestamp, has_short_chapter_gap, load_chapters_sidecar,
+        looks_like_datetime_stem, merge_description_with_chapters, parse_chapter_name,
+        save_chapters_sidecar, ChapterConfig, ChapterNamingMode,
+    };
+    use crate::music::{import_audio_from_dir, YOUTUBE_AUDIO_LIBRARY_URL};
+    use crate::ollama::{
+        ai_cache_key, build_montage_arc, load_ai_score_cache, parse_batch_scores,
+        save_ai_score_cache, AiScoreCache, ClipAiScore,
+    };
+    use std::path::PathBuf;
+
+    #[test]
+    fn chapter_naming_modes_and_datetime_safety() {
+        let hyphen_target = PathBuf::from("Pilot_One-Target.Name-With-Hyphen-Sol.mp4");
+        let simple_target = PathBuf::from("Pilot_One-RivalAce-Sol.mp4");
+        let obs_date = PathBuf::from("2026-12-26 14-22-10.mkv");
+        let replay_date = PathBuf::from("Replay_2026-12-26_14-22-10.mp4");
+        let single_dash = PathBuf::from("Boss_Fight-Final.mp4");
+
+        assert!(looks_like_datetime_stem("2026-12-26 14-22-10"));
+        assert!(looks_like_datetime_stem("Replay_2026-12-26_14-22-10"));
+        assert!(!looks_like_datetime_stem("Pilot_One-Target.Name-With-Hyphen-Sol"));
+
+        let auto_cfg = ChapterConfig::default();
+        assert_eq!(parse_chapter_name(&hyphen_target, &auto_cfg), "Target.Name-With-Hyphen");
+        assert_eq!(parse_chapter_name(&simple_target, &auto_cfg), "RivalAce");
+        assert_eq!(parse_chapter_name(&obs_date, &auto_cfg), "2026-12-26 14-22-10");
+        assert_eq!(parse_chapter_name(&replay_date, &auto_cfg), "Replay 2026-12-26 14-22-10");
+        assert_eq!(parse_chapter_name(&single_dash, &auto_cfg), "Boss Fight-Final");
+
+        let cmdr_loc_cfg = ChapterConfig {
+            mode: ChapterNamingMode::MiddleSegment,
+            prefix: "CMDR ".to_string(),
+            include_location: true,
+        };
+        assert_eq!(
+            parse_chapter_name(&hyphen_target, &cmdr_loc_cfg),
+            "CMDR Target.Name-With-Hyphen (Sol)"
+        );
+
+        let filename_cfg = ChapterConfig {
+            mode: ChapterNamingMode::Filename,
+            prefix: String::new(),
+            include_location: false,
+        };
+        assert_eq!(
+            parse_chapter_name(&simple_target, &filename_cfg),
+            "Pilot One-RivalAce-Sol"
+        );
+    }
+
+    #[test]
+    fn chapter_timestamps_normal_xfade_beat_and_hours() {
+        let cfg = ChapterConfig::default();
+        let clips = vec![
+            (PathBuf::from("Pilot_One-RivalAce-Sol.mp4"), 14.0),
+            (PathBuf::from("Pilot_One-Target.Name-With-Hyphen-Sol.mp4"), 48.0),
+            (PathBuf::from("Pilot_One-ViperNine-Achenar.mp4"), 20.0),
+        ];
+
+        // Instant cuts (no overlap)
+        let (entries, total) = compute_chapter_timestamps(&clips, false, 0.4, &cfg);
+        assert_eq!(entries.len(), 3);
+        assert!((entries[0].start_secs - 0.0).abs() < 1e-6);
+        assert!((entries[1].start_secs - 14.0).abs() < 1e-6);
+        assert!((entries[2].start_secs - 62.0).abs() < 1e-6);
+        assert!((total - 82.0).abs() < 1e-6);
+        assert!(!has_short_chapter_gap(&entries, total));
+        let formatted = format_chapters_text(&entries, total);
+        assert_eq!(
+            formatted,
+            "0:00 RivalAce\n0:14 Target.Name-With-Hyphen\n1:02 ViperNine"
+        );
+
+        // Crossfade overlaps subtract transition duration from subsequent starts
+        let (xf_entries, xf_total) = compute_chapter_timestamps(&clips, true, 1.0, &cfg);
+        assert!((xf_entries[0].start_secs - 0.0).abs() < 1e-6);
+        assert!((xf_entries[1].start_secs - 13.0).abs() < 1e-6);
+        assert!((xf_entries[2].start_secs - 60.0).abs() < 1e-6);
+        assert!((xf_total - 80.0).abs() < 1e-6);
+
+        // Beat-synced short clips (< 10s warning detection)
+        let short_clips = vec![
+            (PathBuf::from("Pilot_One-Alpha-Sol.mp4"), 3.75),
+            (PathBuf::from("Pilot_One-Bravo-Sol.mp4"), 3.75),
+        ];
+        let (s_entries, s_total) = compute_chapter_timestamps(&short_clips, false, 0.0, &cfg);
+        assert!(has_short_chapter_gap(&s_entries, s_total));
+        let s_text = format_chapters_text(&s_entries, s_total);
+        assert!(chapters_text_has_short_gap(&s_text));
+
+        // Hour-long formatting
+        assert_eq!(format_timestamp(0.0, true), "0:00:00");
+        assert_eq!(format_timestamp(3665.0, true), "1:01:05");
+        assert_eq!(format_timestamp(65.0, false), "1:05");
+    }
+
+    #[test]
+    fn chapter_sidecar_roundtrip_and_description_merge() {
+        let dir = std::env::temp_dir().join(format!("clipfarm_ch_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let vid = dir.join("montage_20261226.mp4");
+        let text = "0:00 RivalAce\n0:14 Target.Name-With-Hyphen";
+
+        let sidecar = save_chapters_sidecar(&vid, text).unwrap();
+        assert_eq!(sidecar, chapters_sidecar_path(&vid));
+        assert!(sidecar.file_name().unwrap().to_string_lossy().ends_with(".chapters.txt"));
+        assert_eq!(load_chapters_sidecar(&vid).as_deref(), Some(text));
+
+        let merged = merge_description_with_chapters("Epic highlights!", text, true);
+        assert!(merged.contains("Epic highlights!"));
+        assert!(merged.contains("Chapters:\n0:00 RivalAce"));
+        // Re-merging must not duplicate
+        let merged_again = merge_description_with_chapters(&merged, text, true);
+        assert_eq!(merged, merged_again);
+        // Toggle off omits chapters
+        assert_eq!(
+            merge_description_with_chapters("Epic highlights!", text, false),
+            "Epic highlights!"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batched_ai_score_parser_handles_arrays_objects_and_think_tags() {
+        let raw_obj = r#"<think>analyzing 4 clips</think>
+{"scores": [
+  {"clip": 1, "action": 9, "boom": true, "clarity": 8, "tag": "close-range kill"},
+  {"clip": 2, "action": 4, "boom": false, "clarity": 7, "tag": "approach"},
+  {"clip": 3, "action": 10, "boom": true, "clarity": 10, "tag": "massive explosion"},
+  {"clip": 4, "action": 6, "boom": false, "clarity": 6, "tag": "dogfight"}
+]}"#;
+        let parsed = parse_batch_scores(raw_obj, 4);
+        assert_eq!(parsed.len(), 4);
+        assert_eq!(parsed[0].as_ref().unwrap().action_score, 9.0);
+        assert!(parsed[0].as_ref().unwrap().has_kill_or_explosion);
+        assert_eq!(parsed[1].as_ref().unwrap().action_score, 4.0);
+        assert!(!parsed[1].as_ref().unwrap().has_kill_or_explosion);
+        assert_eq!(parsed[2].as_ref().unwrap().tag, "massive explosion");
+
+        // Bare JSON array also works
+        let raw_arr = r#"[{"clip": 1, "action": 7, "boom": false, "clarity": 8, "tag": "chase"}, {"clip": 2, "action": 9, "boom": true, "clarity": 9, "tag": "kill"}]"#;
+        let parsed2 = parse_batch_scores(raw_arr, 2);
+        assert!(parsed2[0].is_some());
+        assert!(parsed2[1].is_some());
+        assert!(parsed2[1].as_ref().unwrap().has_kill_or_explosion);
+    }
+
+    #[test]
+    fn ai_score_cache_key_invalidation_and_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("clipfarm_aicache_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache_file = dir.join("clipfarm_ai_cache.json");
+        let clip = dir.join("Pilot_One-RivalAce-Sol.mp4");
+        std::fs::write(&clip, b"dummy").unwrap();
+
+        let k1 = ai_cache_key(&clip, 1000, 1700000000, "qwen2.5vl:7b");
+        let k_size = ai_cache_key(&clip, 2000, 1700000000, "qwen2.5vl:7b");
+        let k_mtime = ai_cache_key(&clip, 1000, 1700000999, "qwen2.5vl:7b");
+        let k_model = ai_cache_key(&clip, 1000, 1700000000, "qwen3-vl:8b");
+        assert_ne!(k1, k_size);
+        assert_ne!(k1, k_mtime);
+        assert_ne!(k1, k_model);
+
+        let mut cache = AiScoreCache::new();
+        let score = ClipAiScore {
+            action_score: 9.0,
+            has_kill_or_explosion: true,
+            visual_clarity: 8.5,
+            tag: "big boom".to_string(),
+        };
+        cache.insert(k1.clone(), score.clone());
+        save_ai_score_cache(&cache_file, &cache).unwrap();
+
+        let loaded = load_ai_score_cache(&cache_file);
+        assert_eq!(loaded.get(&k1), Some(&score));
+        assert!(loaded.get(&k_model).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn montage_arc_orders_all_40_clips_with_top_hook_and_strong_finale() {
+        let mut items: Vec<(ClipAiScore, f32)> = Vec::new();
+        for i in 0..40usize {
+            let action = match i {
+                17 => 10.0, // strongest overall hook
+                33 => 9.8,  // huge explosion finale
+                _ => 3.0 + ((i * 7) % 6) as f32,
+            };
+            let boom = i == 17 || i == 33 || (i % 5 == 0);
+            let clarity = if i == 17 || i == 33 { 9.5 } else { 6.0 };
+            let ff = if i == 17 || i == 33 { 0.95 } else { 0.3 + (i % 4) as f32 * 0.1 };
+            items.push((
+                ClipAiScore {
+                    action_score: action,
+                    has_kill_or_explosion: boom,
+                    visual_clarity: clarity,
+                    tag: format!("clip_{i}"),
+                },
+                ff,
+            ));
+        }
+
+        let order = build_montage_arc(&items);
+        assert_eq!(order.len(), 40, "must preserve all 40 clips (no 12-clip cap)");
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..40).collect::<Vec<_>>(), "must be a valid permutation of 0..40");
+        assert_eq!(order[0], 17, "strongest hook must be first");
+        assert_eq!(order[39], 33, "biggest explosion finale must be last");
+    }
+
+    #[test]
+    fn downloads_audio_import_filters_and_deduplicates() {
+        assert_eq!(YOUTUBE_AUDIO_LIBRARY_URL, "https://www.youtube.com/audiolibrary");
+
+        let root = std::env::temp_dir().join(format!("clipfarm_dl_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dl = root.join("Downloads");
+        let music = root.join("_music");
+        std::fs::create_dir_all(&dl).unwrap();
+        std::fs::create_dir_all(&music).unwrap();
+
+        std::fs::write(dl.join("Fast_Metal_Track.mp3"), b"mp3data").unwrap();
+        std::fs::write(dl.join("Boss_Theme.WAV"), b"wavdata").unwrap();
+        std::fs::write(dl.join("notes.txt"), b"not audio").unwrap();
+        std::fs::write(dl.join("screenshot.png"), b"not audio").unwrap();
+        // Pre-existing track in _music
+        std::fs::write(dl.join("Already_Here.mp3"), b"dup").unwrap();
+        std::fs::write(music.join("Already_Here.mp3"), b"existing").unwrap();
+
+        let first = import_audio_from_dir(&dl, &music);
+        assert!(first.errors.is_empty());
+        assert_eq!(first.imported.len(), 2);
+        assert_eq!(first.skipped_existing, 1);
+        assert!(music.join("Fast_Metal_Track.mp3").is_file());
+        assert!(music.join("Boss_Theme.wav").is_file());
+        assert!(!music.join("notes.txt").exists());
+        assert!(!music.join("screenshot.png").exists());
+        // Existing file was not overwritten
+        assert_eq!(std::fs::read(music.join("Already_Here.mp3")).unwrap(), b"existing");
+
+        // Second click skips everything cleanly
+        let second = import_audio_from_dir(&dl, &music);
+        assert_eq!(second.imported.len(), 0);
+        assert_eq!(second.skipped_existing, 3);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

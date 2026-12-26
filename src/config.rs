@@ -166,6 +166,15 @@ pub struct AppConfig {
     /// Number of music beats per kill segment in Beat-Synced Kill Montage mode (4, 8, or 16).
     #[serde(default = "default_kill_montage_beats")]
     pub kill_montage_beats: u32,
+    /// Auto YouTube Chapters: how to name each clip's chapter from its filename.
+    #[serde(default)]
+    pub chapter_naming_mode: crate::chapters::ChapterNamingMode,
+    /// Optional prefix prepended to each chapter label (e.g. "CMDR ").
+    #[serde(default)]
+    pub chapter_prefix: String,
+    /// When true and a location segment is present, append " (Location)" to chapter labels.
+    #[serde(default)]
+    pub chapter_include_location: bool,
 }
 
 pub fn default_youtube_category() -> String {
@@ -236,6 +245,19 @@ impl Default for AppConfig {
             companion_short_max_secs: default_companion_short_max_secs(),
             kill_montage_enabled: false,
             kill_montage_beats: default_kill_montage_beats(),
+            chapter_naming_mode: crate::chapters::ChapterNamingMode::Auto,
+            chapter_prefix: String::new(),
+            chapter_include_location: false,
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn chapter_config(&self) -> crate::chapters::ChapterConfig {
+        crate::chapters::ChapterConfig {
+            mode: self.chapter_naming_mode,
+            prefix: self.chapter_prefix.clone(),
+            include_location: self.chapter_include_location,
         }
     }
 }
