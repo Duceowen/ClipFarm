@@ -23,7 +23,7 @@ use crate::thumbnail::{
 };
 use eframe::egui::{self, Color32, ColorImage, RichText, TextureHandle, TextureOptions, Vec2};
 use image::RgbaImage;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -31,9 +31,10 @@ use std::sync::Arc;
 
 use crate::preview_player::{PreviewFraming, VideoPreviewPlayer};
 use crate::theme::{
-    banner_frame, card_frame, nav_tab, pill, primary_cta, row_frame, step_header, studio_progress_bar, ACCENT,
-    BG_OBSIDIAN as BG_DARK, CARD_BG as PANEL_DARK, COLOR_AI, COLOR_ERR, COLOR_INFO, COLOR_OK,
-    COLOR_WARN, TEXT_MAIN, TEXT_MUTED,
+    banner_frame, card_frame, danger_button, draw_scroll_overflow_cue, elevated_card_frame,
+    nav_tab, pill, primary_cta, row_frame, secondary_button, step_header, studio_progress_bar,
+    ACCENT, BG_OBSIDIAN as BG_DARK, CARD_BG as PANEL_DARK, COLOR_AI, COLOR_ERR, COLOR_INFO,
+    COLOR_OK, COLOR_WARN, TEXT_MAIN, TEXT_MUTED,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +105,12 @@ enum BgEvent {
     AiProgress(String),
     AiOpener(Result<crate::ollama::OpenerOutcome, String>),
     AiOrder(Result<crate::ollama::OrderOutcome, String>),
+    ClipThumbLoaded {
+        path: PathBuf,
+        rgba: RgbaImage,
+    },
+    TransitionPreviewReady(Result<PathBuf, String>),
+    UpdateChecked(Option<crate::updates::UpdateInfo>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,8 +147,21 @@ pub struct ClipFarmApp {
     stitching: bool,
     stitch_progress: f32,
     stitch_status: String,
+    stitch_cancel: Arc<AtomicBool>,
     last_output: Option<PathBuf>,
     last_companion_short: Option<PathBuf>,
+    clip_thumbs: HashMap<PathBuf, TextureHandle>,
+    clip_thumb_pending: HashSet<PathBuf>,
+    clip_thumb_queue: VecDeque<PathBuf>,
+    clip_thumb_worker_busy: bool,
+    clip_order_undo: Vec<Vec<PathBuf>>,
+    dragging_clip_idx: Option<usize>,
+    tx_preview_busy: bool,
+    // Setup Presets UI state
+    selected_preset_name: String,
+    preset_name_input: String,
+    preset_rename_target: Option<String>,
+    preset_rename_input: String,
     ultrawide_hint_shown: bool,
 
     // Tab 2: My Videos
@@ -165,6 +185,10 @@ pub struct ClipFarmApp {
     thumb_dirty: bool,
     thumb_loading_frame: bool,
     thumb_last_saved: Option<PathBuf>,
+    thumb_last_saved_short: Option<PathBuf>,
+    thumb_paired_short: Option<PathBuf>,
+    thumb_create_both: bool,
+    thumb_preview_short: bool,
     thumb_status: String,
     /// (ok, message) of the last save attempt; shown as a green/red banner until dismissed.
     thumb_save_result: Option<(bool, String)>,
@@ -184,6 +208,10 @@ pub struct ClipFarmApp {
     ollama_detected: Option<bool>,
     ollama_probing: bool,
     ollama_probe_msg: String,
+    ollama_last_probe: std::time::Instant,
+    ollama_installed: bool,
+    available_update: Option<crate::updates::UpdateInfo>,
+    update_dismissed: bool,
     ai_thumb_busy: bool,
     ai_thumb_status: String,
     ai_thumb_err: bool,
@@ -249,8 +277,20 @@ impl ClipFarmApp {
             stitching: false,
             stitch_progress: 0.0,
             stitch_status: String::new(),
+            stitch_cancel: Arc::new(AtomicBool::new(false)),
             last_output: None,
             last_companion_short: None,
+            clip_thumbs: HashMap::new(),
+            clip_thumb_pending: HashSet::new(),
+            clip_thumb_queue: VecDeque::new(),
+            clip_thumb_worker_busy: false,
+            clip_order_undo: Vec::new(),
+            dragging_clip_idx: None,
+            tx_preview_busy: false,
+            selected_preset_name: String::new(),
+            preset_name_input: String::new(),
+            preset_rename_target: None,
+            preset_rename_input: String::new(),
             ultrawide_hint_shown: false,
             compiled_videos: Vec::new(),
             compiled_thumbs: HashMap::new(),
@@ -270,6 +310,10 @@ impl ClipFarmApp {
             thumb_dirty: false,
             thumb_loading_frame: false,
             thumb_last_saved: None,
+            thumb_last_saved_short: None,
+            thumb_paired_short: None,
+            thumb_create_both: true,
+            thumb_preview_short: false,
             thumb_status: String::new(),
             thumb_save_result: None,
             status_msg: "Ready.".to_string(),
@@ -281,6 +325,10 @@ impl ClipFarmApp {
             ollama_detected: None,
             ollama_probing: false,
             ollama_probe_msg: String::new(),
+            ollama_last_probe: std::time::Instant::now(),
+            ollama_installed: crate::ollama::find_ollama_executable().is_some(),
+            available_update: None,
+            update_dismissed: false,
             ai_thumb_busy: false,
             ai_thumb_status: String::new(),
             ai_thumb_err: false,
@@ -305,8 +353,15 @@ impl ClipFarmApp {
         app.spawn_encoder_detection();
         app.refresh_clips();
         app.refresh_compiled();
-        // Quiet, non-blocking Ollama probe (2s timeout) so Settings can show whether it's detected.
+        // Quiet, non-blocking Ollama probe (2s timeout) so Settings & header show live status.
         app.probe_ollama(false);
+        if app.config.check_updates_on_startup {
+            let tx = app.tx.clone();
+            std::thread::spawn(move || {
+                let info = crate::updates::check_latest_release(env!("CARGO_PKG_VERSION"));
+                let _ = tx.send(BgEvent::UpdateChecked(info));
+            });
+        }
         app
     }
 
@@ -315,6 +370,7 @@ impl ClipFarmApp {
             return;
         }
         self.ollama_probing = true;
+        self.ollama_last_probe = std::time::Instant::now();
         if manual {
             self.ollama_probe_msg = "Checking Ollama...".to_string();
         }
@@ -328,6 +384,180 @@ impl ClipFarmApp {
 
     fn ai_on(&self) -> bool {
         self.config.ai_enabled
+    }
+
+    /// True only when Local AI is enabled AND Ollama is live-reachable with at least one model.
+    fn ai_ready(&self) -> bool {
+        self.config.ai_enabled
+            && self.ollama_detected == Some(true)
+            && !self.ollama_models.is_empty()
+    }
+
+    fn push_clip_order_undo(&mut self) {
+        let snapshot: Vec<PathBuf> = self.clips.iter().map(|c| c.path.clone()).collect();
+        if self.clip_order_undo.last() == Some(&snapshot) {
+            return;
+        }
+        self.clip_order_undo.push(snapshot);
+        if self.clip_order_undo.len() > 20 {
+            self.clip_order_undo.remove(0);
+        }
+    }
+
+    fn undo_clip_order(&mut self) -> bool {
+        let Some(prev_paths) = self.clip_order_undo.pop() else {
+            return false;
+        };
+        let mut by_path: HashMap<PathBuf, ClipEntry> = self
+            .clips
+            .drain(..)
+            .map(|c| (c.path.clone(), c))
+            .collect();
+        let mut restored = Vec::with_capacity(by_path.len());
+        for p in prev_paths {
+            if let Some(c) = by_path.remove(&p) {
+                restored.push(c);
+            }
+        }
+        for (_, c) in by_path {
+            restored.push(c);
+        }
+        self.clips = restored;
+        self.set_status("Undid last clip reorder.", false);
+        true
+    }
+
+    fn pump_clip_thumb_worker(&mut self) {
+        if self.clip_thumb_worker_busy {
+            return;
+        }
+        let Some(ff) = self.tools.ffmpeg.clone() else {
+            return;
+        };
+        while let Some(path) = self.clip_thumb_queue.pop_front() {
+            if self.clip_thumbs.contains_key(&path) || !path.is_file() {
+                self.clip_thumb_pending.remove(&path);
+                continue;
+            }
+            self.clip_thumb_worker_busy = true;
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                let rgba = grab_frame_png(&ff, &path, 1.0, Some(96))
+                    .or_else(|_| grab_frame_png(&ff, &path, 0.0, Some(96)))
+                    .ok()
+                    .and_then(|png| decode_png_rgba(&png).ok())
+                    .map(|img| {
+                        image::imageops::resize(
+                            &img,
+                            96,
+                            54,
+                            image::imageops::FilterType::Triangle,
+                        )
+                    });
+                if let Some(rgba) = rgba {
+                    let _ = tx.send(BgEvent::ClipThumbLoaded { path, rgba });
+                } else {
+                    // Send 1x1 dark placeholder so worker advances
+                    let _ = tx.send(BgEvent::ClipThumbLoaded {
+                        path,
+                        rgba: image::RgbaImage::from_pixel(1, 1, image::Rgba([20, 24, 34, 255])),
+                    });
+                }
+            });
+            break;
+        }
+    }
+
+    fn queue_missing_clip_thumbs(&mut self) {
+        for clip in &self.clips {
+            if !self.clip_thumbs.contains_key(&clip.path)
+                && !self.clip_thumb_pending.contains(&clip.path)
+            {
+                self.clip_thumb_pending.insert(clip.path.clone());
+                self.clip_thumb_queue.push_back(clip.path.clone());
+            }
+        }
+        self.pump_clip_thumb_worker();
+    }
+
+    fn start_transition_preview(&mut self) {
+        if self.tx_preview_busy {
+            return;
+        }
+        let Some(ff) = self.tools.ffmpeg.clone() else {
+            self.set_status("FFmpeg not found for transition preview.", true);
+            return;
+        };
+        let selected: Vec<PathBuf> = self
+            .clips
+            .iter()
+            .filter(|c| c.included && c.path.is_file())
+            .take(2)
+            .map(|c| c.path.clone())
+            .collect();
+        let clip_a = selected.first().cloned();
+        let clip_b = selected.get(1).cloned();
+        let transition = self.config.transition;
+        let dur = self.config.transition_dur;
+        self.tx_preview_busy = true;
+        self.set_status(&format!("Rendering {} transition preview...", transition.label()), false);
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let res = crate::preview_player::render_transition_preview(
+                &ff,
+                transition,
+                dur,
+                clip_a.as_deref(),
+                clip_b.as_deref(),
+            );
+            let _ = tx.send(BgEvent::TransitionPreviewReady(res));
+        });
+    }
+
+    fn add_dropped_video_files(&mut self, paths: Vec<PathBuf>) {
+        let mut added = 0usize;
+        let existing: HashSet<PathBuf> = self.clips.iter().map(|c| c.path.clone()).collect();
+        for p in paths {
+            if !p.is_file() || existing.contains(&p) {
+                continue;
+            }
+            let ext = p
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if !matches!(ext.as_str(), "mp4" | "mkv" | "mov" | "avi" | "webm" | "flv" | "ts") {
+                continue;
+            }
+            let name = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("clip.mp4")
+                .to_string();
+            let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            let mtime = std::fs::metadata(&p)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            self.clips.push(ClipEntry {
+                path: p.clone(),
+                name,
+                subfolder: String::new(),
+                size,
+                mtime,
+                included: true,
+                duration: None,
+                width: None,
+                height: None,
+                trim_range: None,
+            });
+            added += 1;
+        }
+        if added > 0 {
+            self.spawn_clip_probes();
+        self.queue_missing_clip_thumbs();
+            self.queue_missing_clip_thumbs();
+            self.set_status(&format!("Added {added} dropped video clip(s) to the stitch list."), false);
+        }
     }
 
     fn ai_model(&self) -> String {
@@ -350,6 +580,12 @@ impl ClipFarmApp {
     }
 
     fn start_ai_best_frame(&mut self) {
+        if !self.ai_ready() {
+            self.ai_thumb_status = "Ollama is not running. Start Ollama to use AI features.".to_string();
+            self.ai_thumb_err = true;
+            self.probe_ollama(false);
+            return;
+        }
         if self.ai_thumb_busy {
             return;
         }
@@ -386,6 +622,12 @@ impl ClipFarmApp {
     }
 
     fn start_ai_suggest(&mut self) {
+        if !self.ai_ready() {
+            self.ai_thumb_status = "Ollama is not running. Start Ollama to use AI features.".to_string();
+            self.ai_thumb_err = true;
+            self.probe_ollama(false);
+            return;
+        }
         if self.ai_thumb_busy {
             return;
         }
@@ -417,6 +659,12 @@ impl ClipFarmApp {
     }
 
     fn start_ai_opener(&mut self) {
+        if !self.ai_ready() {
+            self.ai_opener_status = "Ollama is not running. Start Ollama to use AI features.".to_string();
+            self.ai_opener_err = true;
+            self.probe_ollama(false);
+            return;
+        }
         if self.ai_opener_busy || self.stitching {
             return;
         }
@@ -458,6 +706,12 @@ impl ClipFarmApp {
 
 
     fn start_ai_order(&mut self) {
+        if !self.ai_ready() {
+            self.ai_opener_status = "Ollama is not running. Start Ollama to use AI features.".to_string();
+            self.ai_opener_err = true;
+            self.probe_ollama(false);
+            return;
+        }
         if self.ai_opener_busy || self.stitching {
             return;
         }
@@ -667,6 +921,11 @@ impl ClipFarmApp {
             return;
         };
         self.thumb_video = Some(path.clone());
+        self.thumb_paired_short = crate::pairing::load_pair_for_video(&path)
+            .map(|pair| pair.companion_short)
+            .filter(|sp| sp != &path);
+        self.thumb_preview_short = false;
+        self.thumb_last_saved_short = None;
         self.thumb_info = None;
         self.thumb_src_frame = None;
         self.thumb_rendered = None;
@@ -779,13 +1038,28 @@ impl ClipFarmApp {
         self.config.save();
         let pad = self.config.trim_pad_secs as f64;
         let min_keep = self.config.trim_min_secs as f64;
+        let ai_refine = self.config.auto_trim_ai_refine && self.ai_ready();
+        let ollama_url = self.config.ollama_url.clone();
+        let ollama_model = self.ai_model();
         let tx = self.tx.clone();
         let total = targets.len();
         self.set_status(&format!("Scanning {total} clip(s) for dead areas..."), false);
 
         std::thread::spawn(move || {
             for (idx, (path, dur)) in targets.into_iter().enumerate() {
-                if let Ok(range) = analyze_clip_trim(&ff, &path, dur, pad, min_keep) {
+                if let Ok(mut range) = analyze_clip_trim(&ff, &path, dur, pad, min_keep) {
+                    if ai_refine && !ollama_url.is_empty() && !ollama_model.is_empty() {
+                        range = crate::ollama::refine_trim_with_ai(
+                            &ff,
+                            &path,
+                            dur,
+                            range,
+                            min_keep,
+                            &ollama_url,
+                            &ollama_model,
+                            None,
+                        );
+                    }
                     let _ = tx.send(BgEvent::TrimProgress {
                         done: idx + 1,
                         total,
@@ -928,7 +1202,7 @@ impl ClipFarmApp {
             output_label: label,
             render_companion_short: self.config.render_companion_short,
             companion_short_max_secs: self.config.companion_short_max_secs,
-            companion_short_ai: self.ai_on().then(|| CompanionShortAiConfig {
+            companion_short_ai: self.ai_ready().then(|| CompanionShortAiConfig {
                 ollama_url: self.config.ollama_url.clone(),
                 ollama_model: self.config.ollama_model.clone(),
                 game: self.config.youtube_game.clone(),
@@ -936,8 +1210,15 @@ impl ClipFarmApp {
             }),
             kill_montage,
             chapter_config: self.config.chapter_config(),
+            game_audio_volume: self.config.game_audio_volume,
+            music_volume: self.config.music_volume,
+            audio_normalize_enabled: self.config.audio_normalize_enabled,
+            cancel: Some(Arc::clone(&self.stitch_cancel)),
         };
 
+        self.stitch_cancel = Arc::new(AtomicBool::new(false));
+        let mut job = job;
+        job.cancel = Some(Arc::clone(&self.stitch_cancel));
         self.stitching = true;
         self.stitch_progress = 0.0;
         self.stitch_status = "Starting stitch...".to_string();
@@ -1062,6 +1343,69 @@ impl ClipFarmApp {
     fn record_thumb_save_failed(&mut self, err: &str) {
         self.thumb_save_result = Some((false, err.to_string()));
         self.set_status(&format!("Thumbnail save failed: {err}"), true);
+    }
+
+    /// Save BOTH the 16:9 main thumbnail and the 9:16 companion Short thumbnail in one action,
+    /// reusing the same design/text/style and attaching each to its video on YouTube Upload.
+    fn save_paired_thumbnails(&mut self) {
+        let Some(src) = self.thumb_src_frame.clone() else {
+            self.record_thumb_save_failed("No thumbnail frame is loaded yet.");
+            return;
+        };
+        let Some(main_vid) = self.thumb_video.clone() else {
+            self.record_thumb_save_failed("No main video is loaded.");
+            return;
+        };
+        let Some(short_vid) = self.thumb_paired_short.clone() else {
+            self.record_thumb_save_failed("No paired companion Short found.");
+            return;
+        };
+
+        let mut p_main = self.thumb_params.clone();
+        p_main.aspect = ThumbAspect::Landscape16x9;
+        let img_main = render_thumbnail(&src, &p_main);
+
+        let mut p_short = self.thumb_params.clone();
+        p_short.aspect = ThumbAspect::Shorts9x16;
+        let img_short = render_thumbnail(&src, &p_short);
+
+        let out_dir = main_vid
+            .parent()
+            .unwrap_or(&self.config.output_dir)
+            .to_path_buf();
+        let main_stem = main_vid
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("video");
+        let short_stem = short_vid
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("video_short");
+
+        let main_dest = out_dir.join(format!("{main_stem}_thumb.jpg"));
+        let short_dest = out_dir.join(format!("{short_stem}_thumb.jpg"));
+
+        match (
+            save_thumbnail_jpg_to(&img_main, &main_dest),
+            save_thumbnail_jpg_to(&img_short, &short_dest),
+        ) {
+            (Ok(b1), Ok(b2)) => {
+                self.youtube.set_thumbnail(main_dest.clone());
+                self.youtube.set_short_thumbnail(short_dest.clone());
+                self.thumb_last_saved = Some(main_dest.clone());
+                self.thumb_last_saved_short = Some(short_dest.clone());
+                let msg = format!(
+                    "Saved both thumbnails! Main ({}) + Short ({})",
+                    human_size(b1),
+                    human_size(b2)
+                );
+                self.thumb_save_result = Some((true, msg.clone()));
+                self.set_status(&msg, false);
+                self.refresh_compiled();
+            }
+            (Err(e), _) => self.record_thumb_save_failed(&format!("Main thumbnail failed: {e}")),
+            (_, Err(e)) => self.record_thumb_save_failed(&format!("Short thumbnail failed: {e}")),
+        }
     }
 
     fn save_thumbnail_as(&mut self) {
@@ -1203,12 +1547,12 @@ impl ClipFarmApp {
                             self.stitch_status = msg.clone();
                             self.set_status(&msg, !probs.is_empty());
                             self.last_output = Some(out_path.clone());
-                            self.last_companion_short = companion_short;
+                            self.last_companion_short = companion_short.clone();
                             self.refresh_compiled();
                             if archived > 0 {
                                 self.refresh_clips();
                             }
-                            // Auto-pipeline: bind freshly exported video into BOTH Thumbnail Maker & YouTube Upload
+                            // Auto-pipeline: bind freshly exported video (and companion Short if paired) into BOTH Thumbnail Maker & YouTube Upload
                             let title = (!self.ai_title.trim().is_empty()).then(|| self.ai_title.clone());
                             let tags = (!self.ai_tags.trim().is_empty()).then(|| self.ai_tags.clone());
                             let credit = self
@@ -1218,7 +1562,11 @@ impl ClipFarmApp {
                                 .map(|m| m.attribution)
                                 .filter(|s| !s.trim().is_empty());
                             self.load_thumbnail_video(out_path.clone());
-                            self.youtube.load_video(out_path, false, title, tags, credit);
+                            if let Some(short_p) = companion_short {
+                                self.youtube.load_paired_videos(out_path, short_p, title, tags, credit);
+                            } else {
+                                self.youtube.load_video(out_path, false, title, tags, credit);
+                            }
                             if !chapters_text.is_empty() {
                                 self.youtube.set_chapters(chapters_text);
                             }
@@ -1370,12 +1718,55 @@ impl ClipFarmApp {
                         }
                     }
                 }
+                BgEvent::ClipThumbLoaded { path, rgba } => {
+                    self.clip_thumb_worker_busy = false;
+                    self.clip_thumb_pending.remove(&path);
+                    if rgba.width() > 1 {
+                        let tex = rgba_to_tex(ctx, &format!("clip_thumb_{}", path.display()), &rgba);
+                        self.clip_thumbs.insert(path, tex);
+                    }
+                    self.pump_clip_thumb_worker();
+                }
+                BgEvent::TransitionPreviewReady(res) => {
+                    self.tx_preview_busy = false;
+                    match res {
+                        Ok(preview_path) => {
+                            let vi = VideoInfo {
+                                duration: 1.6,
+                                width: 480,
+                                height: 270,
+                                fps: 24.0,
+                                has_audio: false,
+                            };
+                            self.stitcher_player.load(
+                                preview_path,
+                                Some(&vi),
+                                PreviewFraming::Original,
+                                &self.tools,
+                                self.config.music_preview_volume,
+                                true,
+                                true,
+                            );
+                            self.set_status(
+                                &format!("Playing {} transition preview", self.config.transition.label()),
+                                false,
+                            );
+                        }
+                        Err(e) => {
+                            self.set_status(&e, true);
+                        }
+                    }
+                }
+                BgEvent::UpdateChecked(info) => {
+                    self.available_update = info;
+                }
                 BgEvent::AiOrder(result) => {
                     self.ai_opener_busy = false;
                     self.ai_opener_started = None;
                     match result {
                         Ok(out) => {
                             let before: Vec<PathBuf> = self.clips.iter().map(|c| c.path.clone()).collect();
+                            self.push_clip_order_undo();
                             self.clips = crate::ollama::apply_clip_order(&self.clips, |c| c.path.clone(), &out.candidates, &out.order);
                             let changed = before != self.clips.iter().map(|c| c.path.clone()).collect::<Vec<PathBuf>>();
                             let seq = out.order.iter().map(|i| (i + 1).to_string()).collect::<Vec<_>>().join(" > ");
@@ -1542,16 +1933,54 @@ impl ClipFarmApp {
                         self.show_settings = !self.show_settings;
                     }
                     if self.ai_on() {
-                        let ai_ok = self.ollama_detected == Some(true);
-                        pill(
-                            ui,
-                            if ai_ok { "AI Ready" } else { "AI Enabled" },
-                            if ai_ok { COLOR_AI } else { COLOR_WARN },
-                        );
+                        if self.ai_ready() {
+                            let model = self.ai_model();
+                            pill(ui, "Ollama Online", COLOR_AI)
+                                .on_hover_text(format!("Local Ollama server is reachable (model: {model})"));
+                        } else {
+                            if self.ollama_installed && ui.small_button("Start Ollama").on_hover_text("Launch your installed Ollama app").clicked() {
+                                match crate::ollama::launch_ollama_app() {
+                                    Ok(()) => {
+                                        self.set_status("Starting Ollama... probing connection.", false);
+                                        self.probe_ollama(true);
+                                    }
+                                    Err(e) => self.set_status(&e, true),
+                                }
+                            }
+                            pill(ui, "Ollama Offline", COLOR_ERR)
+                                .on_hover_text("Ollama is not running. AI actions are disabled until Ollama starts.");
+                        }
                     }
                     pill(ui, &format!("GPU: {}", self.detected_encoder.display_label()), COLOR_OK);
                 });
             });
+
+            if let Some(upd) = self.available_update.clone() {
+                if !self.update_dismissed {
+                    ui.add_space(4.0);
+                    banner_frame(COLOR_INFO).show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            pill(ui, "UPDATE AVAILABLE", COLOR_INFO);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} is available (you have v{}).",
+                                    upd.title,
+                                    env!("CARGO_PKG_VERSION")
+                                ))
+                                .size(12.0)
+                                .strong()
+                                .color(TEXT_MAIN),
+                            );
+                            if ui.small_button("Open Release Page").clicked() {
+                                crate::youtube::open_url_in_browser(&upd.release_url);
+                            }
+                            if ui.small_button("Dismiss").clicked() {
+                                self.update_dismissed = true;
+                            }
+                        });
+                    });
+                }
+            }
 
             if !self.tools.ready() {
                 egui::Frame::new()
@@ -1691,6 +2120,20 @@ impl ClipFarmApp {
                                 }
                                 ui.end_row();
 
+                                // Startup Update Check
+                                ui.label("Updates:");
+                                if ui
+                                    .checkbox(
+                                        &mut self.config.check_updates_on_startup,
+                                        "Check GitHub for newer ClipFarm releases on startup",
+                                    )
+                                    .on_hover_text("Quietly checks Duceowen/ClipFarm releases in the background. Never auto-downloads.")
+                                    .changed()
+                                {
+                                    self.config.save();
+                                }
+                                ui.end_row();
+
                                 // Optional local AI (Ollama)
                                 ui.label("Local AI:");
                                 let mut ai_changed = false;
@@ -1711,8 +2154,17 @@ impl ClipFarmApp {
                                             ui.label(RichText::new(&self.ollama_probe_msg).size(12.0).color(COLOR_OK));
                                         }
                                         Some(false) => {
-                                            ui.label(RichText::new("●").color(TEXT_MUTED));
-                                            ui.label(RichText::new("Ollama not detected").size(12.0).color(TEXT_MUTED));
+                                            ui.label(RichText::new("●").color(COLOR_ERR));
+                                            ui.label(RichText::new("Ollama offline").size(12.0).color(COLOR_ERR));
+                                            if self.ollama_installed && ui.small_button("Start Ollama").clicked() {
+                                                match crate::ollama::launch_ollama_app() {
+                                                    Ok(()) => {
+                                                        self.set_status("Starting Ollama...", false);
+                                                        self.probe_ollama(true);
+                                                    }
+                                                    Err(e) => self.set_status(&e, true),
+                                                }
+                                            }
                                         }
                                         None => {
                                             ui.label(RichText::new("checking...").size(12.0).color(TEXT_MUTED));
@@ -1919,12 +2371,131 @@ impl ClipFarmApp {
             .min_width(300.0)
             .show_inside(ui, |ui| {
                 egui::ScrollArea::vertical()
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                     .id_salt("stitcher_right_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                    // 1. Auto-Trim Dead Areas
-                    ui.group(|ui| {
-                        ui.label(RichText::new("Auto-Trim Dead Areas").strong().color(ACCENT));
+                    // 0. Setup Presets (Built-in & User-Saved — never stores credentials)
+                    card_frame().show(ui, |ui| {
+                        ui.label(RichText::new("Setup Presets").strong().color(ACCENT));
+                        ui.add_space(3.0);
+                        let built_ins = crate::presets::built_in_presets();
+                        let selected_display = if self.selected_preset_name.is_empty() {
+                            "Load a preset...".to_string()
+                        } else {
+                            self.selected_preset_name.clone()
+                        };
+                        let mut apply_preset: Option<crate::presets::SetupPreset> = None;
+                        egui::ComboBox::from_id_salt("setup_presets_combo")
+                            .selected_text(selected_display)
+                            .width(260.0)
+                            .show_ui(ui, |ui| {
+                                ui.label(RichText::new("Built-in").size(11.0).strong().color(TEXT_MUTED));
+                                for p in &built_ins {
+                                    if ui.selectable_label(self.selected_preset_name == p.name, &p.name).clicked() {
+                                        apply_preset = Some(p.clone());
+                                    }
+                                }
+                                if !self.config.saved_presets.is_empty() {
+                                    ui.separator();
+                                    ui.label(RichText::new("My Presets").size(11.0).strong().color(TEXT_MUTED));
+                                    for p in &self.config.saved_presets {
+                                        if ui.selectable_label(self.selected_preset_name == p.name, &p.name).clicked() {
+                                            apply_preset = Some(p.clone());
+                                        }
+                                    }
+                                }
+                            });
+                        if let Some(preset) = apply_preset {
+                            preset.apply_to_config(&mut self.config);
+                            self.config.save();
+                            self.selected_preset_name = preset.name.clone();
+                            self.set_status(&format!("Loaded preset: {}", preset.name), false);
+                        }
+
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.preset_name_input)
+                                    .desired_width(155.0)
+                                    .hint_text("New preset name..."),
+                            );
+                            if ui.add(secondary_button("Save")).clicked() {
+                                let name = self.preset_name_input.trim().to_string();
+                                let cfg_snap = self.config.clone();
+                                match crate::presets::save_user_preset(&mut self.config.saved_presets, &name, &cfg_snap) {
+                                    Ok(()) => {
+                                        self.selected_preset_name = name.clone();
+                                        self.preset_name_input.clear();
+                                        self.config.save();
+                                        self.set_status(&format!("Saved preset: {name}"), false);
+                                    }
+                                    Err(e) => self.set_status(&e, true),
+                                }
+                            }
+                        });
+
+                        let is_user_preset = self
+                            .config
+                            .saved_presets
+                            .iter()
+                            .any(|p| p.name.eq_ignore_ascii_case(&self.selected_preset_name));
+                        if is_user_preset {
+                            ui.horizontal_wrapped(|ui| {
+                                if self.preset_rename_target.is_some() {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.preset_rename_input)
+                                            .desired_width(130.0)
+                                            .hint_text("New name..."),
+                                    );
+                                    if ui.small_button("OK").clicked() {
+                                        if let Some(old_n) = self.preset_rename_target.take() {
+                                            let new_n = self.preset_rename_input.trim().to_string();
+                                            match crate::presets::rename_user_preset(
+                                                &mut self.config.saved_presets,
+                                                &old_n,
+                                                &new_n,
+                                            ) {
+                                                Ok(()) => {
+                                                    self.selected_preset_name = new_n.clone();
+                                                    self.config.save();
+                                                    self.set_status(&format!("Renamed preset to {new_n}"), false);
+                                                }
+                                                Err(e) => self.set_status(&e, true),
+                                            }
+                                        }
+                                    }
+                                    if ui.small_button("Cancel").clicked() {
+                                        self.preset_rename_target = None;
+                                    }
+                                } else {
+                                    if ui.small_button("Rename").clicked() {
+                                        self.preset_rename_target = Some(self.selected_preset_name.clone());
+                                        self.preset_rename_input = self.selected_preset_name.clone();
+                                    }
+                                    if ui.small_button("Delete").clicked() {
+                                        let del = self.selected_preset_name.clone();
+                                        if crate::presets::delete_user_preset(&mut self.config.saved_presets, &del) {
+                                            self.selected_preset_name.clear();
+                                            self.config.save();
+                                            self.set_status(&format!("Deleted preset: {del}"), false);
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    });
+
+                    ui.add_space(6.0);
+
+                    // 1. Auto-Trim Dead Space (honest label: audio/motion analysis, no AI needed)
+                    card_frame().show(ui, |ui| {
+                        ui.label(RichText::new("Auto-Trim Dead Space").strong().color(ACCENT));
+                        ui.label(
+                            RichText::new("Uses audio & motion analysis (no AI required).")
+                                .size(11.0)
+                                .color(TEXT_MUTED),
+                        );
                         ui.horizontal(|ui| {
                             if ui
                                 .checkbox(&mut self.config.auto_trim_enabled, "Enable auto-trim")
@@ -1968,28 +2539,63 @@ impl ClipFarmApp {
                                 self.config.save();
                             }
                         });
+                        if self.ai_on() {
+                            let ai_ok = self.ai_ready();
+                            let resp = ui.add_enabled(
+                                ai_ok,
+                                egui::Checkbox::new(
+                                    &mut self.config.auto_trim_ai_refine,
+                                    "AI-assisted trim refinement (uses Ollama)",
+                                ),
+                            );
+                            if resp.changed() {
+                                self.config.save();
+                            }
+                            if !ai_ok {
+                                resp.on_disabled_hover_text("Ollama is offline. Standard audio/motion auto-trim still works.");
+                            }
+                        }
                     });
 
                     ui.add_space(6.0);
 
-                    // 2. Transitions
-                    ui.group(|ui| {
-                        ui.label(RichText::new("Transitions").strong().color(ACCENT));
+                    // 2. Transitions (grouped FFmpeg xfade presets + live preview)
+                    card_frame().show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Transitions").strong().color(ACCENT));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let prev_btn = ui.add_enabled(
+                                    !self.tx_preview_busy && self.tools.ready(),
+                                    secondary_button(if self.tx_preview_busy { "Rendering..." } else { "Preview" }),
+                                );
+                                if prev_btn.on_hover_text("Render a quick 1.3s preview of this transition").clicked() {
+                                    self.start_transition_preview();
+                                }
+                            });
+                        });
                         egui::ComboBox::from_id_salt("transition_combo")
-                            .selected_text(self.config.transition.label())
+                            .selected_text(format!(
+                                "{} ({})",
+                                self.config.transition.label(),
+                                self.config.transition.group().label()
+                            ))
                             .width(260.0)
                             .show_ui(ui, |ui| {
-                                for p in TransitionPreset::ALL {
-                                    if ui
-                                        .selectable_value(
-                                            &mut self.config.transition,
-                                            p,
-                                            p.label(),
-                                        )
-                                        .changed()
-                                    {
-                                        self.config.save();
+                                for grp in crate::config::TransitionGroup::ALL {
+                                    ui.label(RichText::new(grp.label()).size(11.0).strong().color(ACCENT));
+                                    for p in TransitionPreset::ALL.iter().copied().filter(|t| t.group() == grp) {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.config.transition,
+                                                p,
+                                                p.label(),
+                                            )
+                                            .changed()
+                                        {
+                                            self.config.save();
+                                        }
                                     }
+                                    ui.separator();
                                 }
                             });
                         if self.config.transition != TransitionPreset::InstantCut {
@@ -2248,6 +2854,47 @@ impl ClipFarmApp {
                         {
                             self.config.save();
                         }
+                        if ui
+                            .checkbox(
+                                &mut self.config.audio_normalize_enabled,
+                                "Audio Leveling (-14 LUFS + Limiter)",
+                            )
+                            .on_hover_text("Normalizes final mix loudness around -14 LUFS with a true-peak limiter for main video, companion Short, and Shorts Remix.")
+                            .changed()
+                        {
+                            self.config.save();
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label("Game Vol:");
+                            let mut gv = (self.config.game_audio_volume * 100.0).round();
+                            if ui
+                                .add_enabled(
+                                    !self.config.mute_game_audio,
+                                    egui::Slider::new(&mut gv, 0.0..=150.0)
+                                        .suffix("%")
+                                        .fixed_decimals(0),
+                                )
+                                .changed()
+                            {
+                                self.config.game_audio_volume = (gv / 100.0).clamp(0.0, 1.5);
+                                self.config.save();
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Music Vol:");
+                            let mut mv = (self.config.music_volume * 100.0).round();
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut mv, 0.0..=100.0)
+                                        .suffix("%")
+                                        .fixed_decimals(0),
+                                )
+                                .changed()
+                            {
+                                self.config.music_volume = (mv / 100.0).clamp(0.0, 1.0);
+                                self.config.save();
+                            }
+                        });
                         if self.clip_source == ClipSourceMode::Archive {
                             let mut disabled_val = false;
                             ui.add_enabled(
@@ -2486,6 +3133,17 @@ impl ClipFarmApp {
                             stage,
                             &format!("{pct}%"),
                         );
+                        if self.stitching {
+                            ui.add_space(4.0);
+                            if ui
+                                .add(danger_button("Cancel Render"))
+                                .on_hover_text("Immediately stops FFmpeg, removes partial output, and keeps all clips unarchived.")
+                                .clicked()
+                            {
+                                self.stitch_cancel.store(true, Ordering::Relaxed);
+                                self.stitch_status = "Cancelling render...".to_string();
+                            }
+                        }
                     } else if !self.stitch_status.is_empty() {
                         ui.add_space(4.0);
                         ui.label(RichText::new(&self.stitch_status).size(12.0).color(TEXT_MUTED));
@@ -2503,9 +3161,15 @@ impl ClipFarmApp {
                                     .color(COLOR_OK),
                             );
                             ui.add_space(4.0);
+                            let has_pair = self.last_companion_short.is_some();
                             ui.horizontal_wrapped(|ui| {
+                                let thumb_label = if has_pair {
+                                    "Make Thumbnails (Main + Short) ->"
+                                } else {
+                                    "Open in Thumbnail Maker ->"
+                                };
                                 let thumb_btn = egui::Button::new(
-                                    RichText::new("Open in Thumbnail Maker ->")
+                                    RichText::new(thumb_label)
                                         .strong()
                                         .color(Color32::BLACK),
                                 )
@@ -2513,7 +3177,12 @@ impl ClipFarmApp {
                                 if ui.add(thumb_btn).clicked() {
                                     stitch_thumb_req = Some(last.clone());
                                 }
-                                if ui.button("Open in YouTube Upload ->").clicked() {
+                                let yt_label = if has_pair {
+                                    "Upload Both to YouTube ->"
+                                } else {
+                                    "Open in YouTube Upload ->"
+                                };
+                                if ui.button(yt_label).clicked() {
                                     stitch_upload_req = Some((last.clone(), false));
                                 }
                                 if ui.small_button("Reveal").clicked() {
@@ -2804,6 +3473,7 @@ impl ClipFarmApp {
                     ui.menu_button("Sort Order v", |ui| {
                         for preset in AutoOrderPreset::ALL {
                             if ui.button(preset.label()).clicked() {
+                                self.push_clip_order_undo();
                                 apply_auto_order(&mut self.clips, preset);
                                 self.ai_clip_badges.clear();
                                 self.ai_opener_status.clear();
@@ -2815,26 +3485,41 @@ impl ClipFarmApp {
                     .response
                     .on_hover_text("Reorder clips by date, length, shuffle, or action flow");
 
+                    if ui
+                        .add_enabled(!self.clip_order_undo.is_empty(), secondary_button("Undo Sort"))
+                        .on_hover_text("Undo the last clip reorder or AI sort (Ctrl+Z)")
+                        .clicked()
+                    {
+                        self.undo_clip_order();
+                    }
+
                     if self.ai_on() {
                         ui.separator();
-                        pill(ui, "LOCAL AI", COLOR_AI);
+                        let ai_ok = self.ai_ready();
+                        pill(
+                            ui,
+                            if ai_ok { "LOCAL AI" } else { "OLLAMA OFFLINE" },
+                            if ai_ok { COLOR_AI } else { COLOR_ERR },
+                        );
                         let n_inc = self.clips.iter().filter(|c| c.included).count();
                         if ui
                             .add_enabled(
-                                !self.ai_opener_busy && !self.stitching && n_inc >= 2,
+                                ai_ok && !self.ai_opener_busy && !self.stitching && n_inc >= 2,
                                 egui::Button::new(if self.ai_opener_busy { "AI thinking..." } else { "AI Pick #1 Hook" }),
                             )
                             .on_hover_text("Inspects up to 8 included clips and moves the strongest opener hook to #1")
+                            .on_disabled_hover_text("Ollama is not running. Start Ollama to use AI sorting.")
                             .clicked()
                         {
                             self.start_ai_opener();
                         }
                         if ui
                             .add_enabled(
-                                !self.ai_opener_busy && !self.stitching && n_inc >= 2,
+                                ai_ok && !self.ai_opener_busy && !self.stitching && n_inc >= 2,
                                 egui::Button::new("AI Order All"),
                             )
                             .on_hover_text("Arranges included clips into a montage arc: best opener -> rising action -> biggest finale")
+                            .on_disabled_hover_text("Ollama is not running. Start Ollama to use AI sorting.")
                             .clicked()
                         {
                             self.start_ai_order();
@@ -2922,12 +3607,22 @@ impl ClipFarmApp {
             // Scrollable clip list
             let mut move_up: Option<usize> = None;
             let mut move_down: Option<usize> = None;
+            let mut drag_reorder: Option<(usize, usize)> = None;
             let mut play_clip: Option<(PathBuf, Option<VideoInfo>)> = None;
             let mut thumb_path: Option<PathBuf> = None;
             let auto_trim_on = self.config.auto_trim_enabled;
             let badges = self.ai_clip_badges.clone();
+            let thumb_ids: HashMap<PathBuf, egui::TextureId> = self
+                .clip_thumbs
+                .iter()
+                .map(|(k, v)| (k.clone(), v.id()))
+                .collect();
 
-            egui::ScrollArea::vertical().show(ui, |ui| {
+            let clip_scroll_out = egui::ScrollArea::vertical()
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                .id_salt("stitcher_clip_list_scroll")
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                .show(ui, |ui| {
                 if self.clips.is_empty() {
                     ui.add_space(20.0);
                     ui.label(
@@ -2939,9 +3634,24 @@ impl ClipFarmApp {
                 let count = self.clips.len();
                 for idx in 0..count {
                     let clip = &mut self.clips[idx];
-                    row_frame(idx % 2 == 1).show(ui, |ui| {
+                    let is_dragged = self.dragging_clip_idx == Some(idx);
+                    let row_resp = row_frame(is_dragged).show(ui, |ui| {
                         ui.horizontal(|ui| {
+                            let handle = ui.add(
+                                egui::Label::new(RichText::new("::").strong().color(TEXT_MUTED))
+                                    .sense(egui::Sense::drag()),
+                            )
+                            .on_hover_text("Drag to reorder clips");
+                            if handle.drag_started() {
+                                self.dragging_clip_idx = Some(idx);
+                            }
                             ui.checkbox(&mut clip.included, "");
+                            if let Some(&tid) = thumb_ids.get(&clip.path) {
+                                ui.image((tid, Vec2::new(64.0, 36.0)));
+                            } else {
+                                let (r, _) = ui.allocate_exact_size(Vec2::new(64.0, 36.0), egui::Sense::hover());
+                                ui.painter().rect_filled(r, egui::CornerRadius::same(4), crate::theme::BG_OBSIDIAN);
+                            }
                             ui.label(
                                 RichText::new(format!("#{}", idx + 1))
                                     .size(11.0)
@@ -3021,14 +3731,40 @@ impl ClipFarmApp {
                             );
                         });
                     });
+                    if let Some(src_idx) = self.dragging_clip_idx {
+                        if src_idx != idx && row_resp.response.hovered() {
+                            ui.painter().hline(
+                                row_resp.response.rect.x_range(),
+                                row_resp.response.rect.top(),
+                                egui::Stroke::new(2.0, ACCENT),
+                            );
+                            if ui.input(|i| i.pointer.any_released()) {
+                                drag_reorder = Some((src_idx, idx));
+                            }
+                        }
+                    }
                     ui.add_space(2.0);
                 }
             });
+            draw_scroll_overflow_cue(ui, &clip_scroll_out);
+            if ui.input(|i| i.pointer.any_released()) {
+                self.dragging_clip_idx = None;
+            }
+            if let Some((from, to)) = drag_reorder {
+                if from < self.clips.len() && to < self.clips.len() && from != to {
+                    self.push_clip_order_undo();
+                    let item = self.clips.remove(from);
+                    self.clips.insert(to, item);
+                    self.set_status("Reordered clip.", false);
+                }
+            }
 
             if let Some(i) = move_up {
+                self.push_clip_order_undo();
                 self.clips.swap(i, i - 1);
             }
             if let Some(i) = move_down {
+                self.push_clip_order_undo();
                 self.clips.swap(i, i + 1);
             }
             if let Some((p, vi)) = play_clip {
@@ -3395,6 +4131,7 @@ impl ClipFarmApp {
             .min_width(290.0)
             .show_inside(ui, |ui| {
                 egui::ScrollArea::vertical()
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                     .id_salt("thumb_controls_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -3672,8 +4409,18 @@ impl ClipFarmApp {
                                 let is_short = self.thumb_params.aspect == ThumbAspect::Shorts9x16;
                                 let title = (!self.ai_title.trim().is_empty()).then(|| self.ai_title.clone());
                                 let tags = (!self.ai_tags.trim().is_empty()).then(|| self.ai_tags.clone());
-                                self.open_in_youtube_upload(vp, is_short, title, tags, None);
-                                self.youtube.set_thumbnail(saved.clone());
+                                if let Some(sp) = self.thumb_paired_short.clone() {
+                                    self.stop_all_previews();
+                                    self.youtube.load_paired_videos(vp, sp, title, tags, None);
+                                    self.youtube.set_thumbnail(saved.clone());
+                                    if let Some(st) = self.thumb_last_saved_short.clone() {
+                                        self.youtube.set_short_thumbnail(st);
+                                    }
+                                    self.tab = Tab::YouTube;
+                                } else {
+                                    self.open_in_youtube_upload(vp, is_short, title, tags, None);
+                                    self.youtube.set_thumbnail(saved.clone());
+                                }
                             } else {
                                 self.stop_all_previews();
                                 self.tab = Tab::YouTube;
@@ -3695,6 +4442,7 @@ impl ClipFarmApp {
         // Main left panel: Video selector, live preview, timeline & 6 sample frames
         egui::CentralPanel::default().show_inside(ui, |ui| {
             egui::ScrollArea::vertical()
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                 .id_salt("thumb_main_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
@@ -3726,6 +4474,50 @@ impl ClipFarmApp {
                 }
             });
             ui.separator();
+
+            // Paired Main (16:9) + Companion Short (9:16) thumbnail mode
+            if let Some(short_p) = self.thumb_paired_short.clone() {
+                elevated_card_frame().show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        pill(ui, "PAIRED SHORT DETECTED", COLOR_AI);
+                        ui.checkbox(
+                            &mut self.thumb_create_both,
+                            RichText::new("Create Both Thumbnails (16:9 + 9:16 Short)").strong(),
+                        );
+                        if self.thumb_create_both {
+                            if ui
+                                .selectable_label(!self.thumb_preview_short, "Preview Main (16:9)")
+                                .clicked()
+                            {
+                                self.thumb_preview_short = false;
+                                self.thumb_params.aspect = ThumbAspect::Landscape16x9;
+                                self.thumb_dirty = true;
+                            }
+                            if ui
+                                .selectable_label(self.thumb_preview_short, "Preview Short (9:16)")
+                                .clicked()
+                            {
+                                self.thumb_preview_short = true;
+                                self.thumb_params.aspect = ThumbAspect::Shorts9x16;
+                                self.thumb_dirty = true;
+                            }
+                            if ui
+                                .add_enabled(
+                                    self.thumb_src_frame.is_some(),
+                                    primary_cta("Save Both Thumbnails", 180.0),
+                                )
+                                .on_hover_text("Saves both 16:9 Main and 9:16 Short thumbnails in one click and attaches them to YouTube Upload")
+                                .clicked()
+                            {
+                                self.save_paired_thumbnails();
+                            }
+                        }
+                        let sname = short_p.file_name().and_then(|s| s.to_str()).unwrap_or("short.mp4");
+                        ui.label(RichText::new(format!("Short: {sname}")).size(11.0).color(TEXT_MUTED));
+                    });
+                });
+                ui.add_space(6.0);
+            }
 
             // Mode toggle: Thumbnail Overlay vs Live Playable Video Scrubber
             ui.horizontal(|ui| {
@@ -3861,6 +4653,35 @@ impl ClipFarmApp {
 impl eframe::App for ClipFarmApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_events(ctx);
+
+        // Periodic background Ollama health refresh (every 15s while Local AI is enabled)
+        if self.config.ai_enabled
+            && !self.ollama_probing
+            && self.ollama_last_probe.elapsed() >= std::time::Duration::from_secs(15)
+        {
+            self.probe_ollama(false);
+        }
+
+        // Ctrl+Z Undo Sort on Clip Stitcher when no text field is focused
+        if self.tab == Tab::Stitcher && !ctx.wants_keyboard_input() {
+            let undo_pressed = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z));
+            if undo_pressed {
+                self.undo_clip_order();
+            }
+        }
+
+        // OS file drag-and-drop onto window adds video files to Clip Stitcher
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            self.tab = Tab::Stitcher;
+            self.add_dropped_video_files(dropped);
+        }
 
         // Keep repainting smoothly while background jobs are running
         if self.stitching

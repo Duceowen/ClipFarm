@@ -7,18 +7,21 @@ mod config;
 mod ffmpeg;
 mod library;
 mod music;
-mod ollama;
 mod music_ui;
+mod ollama;
+mod pairing;
+mod presets;
 mod preview_player;
-mod theme;
 mod selftest;
 mod shorts;
 mod shorts_ui;
 mod stitch;
+mod tests;
+mod theme;
 mod thumbnail;
+mod updates;
 mod youtube;
 mod youtube_ui;
-mod tests;
 
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {

@@ -428,6 +428,10 @@ mod tests {
             output_label: "unit_stitch".to_string(),
             kill_montage: None,
             chapter_config: Default::default(),
+            game_audio_volume: 1.0,
+            music_volume: 0.35,
+            audio_normalize_enabled: true,
+            cancel: None,
         };
 
         let res = run_stitch(&job, |_pct, _msg| {}).expect("run_stitch failed");
@@ -1189,7 +1193,10 @@ mod shorts_tests {
             pan,
             transition: TransitionPreset::QuickFade,
             keep_game_audio: true,
+            game_audio_volume: 1.0,
             music_path: None,
+            music_volume: 0.35,
+            audio_normalize_enabled: true,
             encoder: EncoderKind::Libx264,
         };
         let (fc, v, a, total) = build_short_filter(&mk(FramingMode::CenterCrop, 0.0));
@@ -1286,7 +1293,10 @@ mod shorts_tests {
                 pan: 0.5,
                 transition,
                 keep_game_audio: true,
+                game_audio_volume: 1.0,
                 music_path: None,
+                music_volume: 0.35,
+                audio_normalize_enabled: true,
                 encoder: EncoderKind::Libx264,
             };
             let ctl = JobControl::new();
@@ -1347,7 +1357,10 @@ mod shorts_audio_export_tests {
                     pan: 0.0,
                     transition,
                     keep_game_audio: keep,
+                    game_audio_volume: 1.0,
                     music_path: if mus { Some(music.clone()) } else { None },
+                    music_volume: 0.35,
+                    audio_normalize_enabled: true,
                     encoder: EncoderKind::Libx264,
                 };
                 let out = export_short(&job, &JobControl::new(), |_, _| {})
@@ -1566,6 +1579,7 @@ mod mega_cook_tests {
             privacy_status: "unlisted".to_string(),
             is_short: true,
             music_credit: "Music: Synth Drive by Artist (CC BY 4.0)".to_string(),
+            publish_at: None,
         };
         let j = build_video_metadata_json(&meta);
         assert_eq!(j["snippet"]["title"], "Insane Combat Montage");
@@ -2095,6 +2109,10 @@ mod v030_tests {
                 known_bpm: Some(128.0),
             }),
             chapter_config: Default::default(),
+            game_audio_volume: 1.0,
+            music_volume: 0.35,
+            audio_normalize_enabled: true,
+            cancel: None,
         };
         assert!(!job.move_to_archive);
         assert_eq!(job.kill_montage.as_ref().unwrap().beats_per_cut, 8);
@@ -2735,5 +2753,401 @@ mod v050_feature_tests {
         assert_eq!(second.skipped_existing, 3);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod v060_feature_tests {
+    use crate::chapters::{compute_chapter_timestamps, ChapterConfig};
+    use crate::config::{AppConfig, OutputPreset, TransitionGroup, TransitionPreset};
+    use crate::ffmpeg::{EncoderKind, Tools, VideoInfo};
+    use crate::pairing::{load_pair_for_video, pair_sidecar_path, save_pair_sidecar};
+    use crate::presets::{
+        built_in_presets, delete_user_preset, rename_user_preset, save_user_preset, SetupPreset,
+    };
+    use crate::preview_player::{
+        build_video_preview_args_ext, playback_proxy_dimensions, render_transition_preview,
+        PreviewFraming, PREVIEW_FPS,
+    };
+    use crate::shorts::{build_short_filter, FramingMode, ShortJob, ShortSegment};
+    use crate::stitch::{
+        build_companion_short_filter_ext, run_stitch, ClipSegment, StitchJob, AUDIO_LEVELING_FILTER,
+    };
+    use crate::updates::{is_newer_version, parse_latest_release_json, parse_semver};
+    use crate::youtube::{
+        add_one_day_schedule, build_video_metadata_json, parse_local_schedule_against,
+        UploadMetadata,
+    };
+    use crate::youtube_ui::YouTubeUi;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    #[test]
+    fn visible_solid_scrollbars_applied_in_theme() {
+        let ctx = eframe::egui::Context::default();
+        crate::theme::apply_theme(&ctx);
+        let scroll = ctx.style().spacing.scroll;
+        assert!(!scroll.floating, "scrollbars must not be hidden floating hairlines");
+        assert!(scroll.bar_width >= 10.0);
+        assert!(scroll.dormant_handle_opacity >= 0.75);
+    }
+
+    #[test]
+    fn pairing_sidecar_roundtrip_from_main_and_short() {
+        let dir = std::env::temp_dir().join(format!("clipfarm_pair_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let main_p = dir.join("highlight_20261228.mp4");
+        let short_p = dir.join("highlight_20261228_short.mp4");
+        std::fs::write(&main_p, b"main").unwrap();
+        std::fs::write(&short_p, b"short").unwrap();
+
+        let sc = save_pair_sidecar(&main_p, &short_p).unwrap();
+        assert_eq!(sc, pair_sidecar_path(&main_p));
+        assert!(sc.is_file());
+
+        // Lookup from main video
+        let from_main = load_pair_for_video(&main_p).expect("pair from main");
+        assert_eq!(from_main.main_video, main_p);
+        assert_eq!(from_main.companion_short, short_p);
+
+        // Lookup from companion Short
+        let from_short = load_pair_for_video(&short_p).expect("pair from short");
+        assert_eq!(from_short.main_video, main_p);
+        assert_eq!(from_short.companion_short, short_p);
+
+        // Missing file returns None
+        let _ = std::fs::remove_file(&short_p);
+        assert!(load_pair_for_video(&main_p).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expanded_transitions_backward_compat_groups_and_chapters() {
+        assert_eq!(TransitionPreset::ALL.len(), 24);
+        // Legacy serde names must still deserialize identically
+        for (raw, expected) in [
+            ("\"InstantCut\"", TransitionPreset::InstantCut),
+            ("\"QuickFade\"", TransitionPreset::QuickFade),
+            ("\"FlashWhite\"", TransitionPreset::FlashWhite),
+            ("\"ZoomIn\"", TransitionPreset::ZoomIn),
+            ("\"WhipLeft\"", TransitionPreset::WhipLeft),
+            ("\"WhipRight\"", TransitionPreset::WhipRight),
+            ("\"Dissolve\"", TransitionPreset::Dissolve),
+        ] {
+            let parsed: TransitionPreset = serde_json::from_str(raw).unwrap();
+            assert_eq!(parsed, expected);
+        }
+        // Every TransitionGroup has at least one transition
+        for grp in TransitionGroup::ALL {
+            assert!(TransitionPreset::ALL.iter().any(|t| t.group() == grp));
+        }
+        // Non-cut transitions have an xfade filter name and work with chapter timestamp math
+        for t in TransitionPreset::ALL {
+            if t == TransitionPreset::InstantCut {
+                assert!(t.xfade_name().is_none());
+            } else {
+                assert!(t.xfade_name().is_some());
+                let clips = vec![
+                    (PathBuf::from("ClipA.mp4"), 15.0),
+                    (PathBuf::from("ClipB.mp4"), 15.0),
+                ];
+                let (entries, total) =
+                    compute_chapter_timestamps(&clips, true, 0.5, &ChapterConfig::default());
+                assert_eq!(entries.len(), 2);
+                assert!((entries[1].start_secs - 14.5).abs() < 0.01);
+                assert!((total - 29.5).abs() < 0.01);
+            }
+        }
+    }
+
+    #[test]
+    fn preview_proxy_hwaccel_and_transition_preview_render() {
+        assert_eq!(PREVIEW_FPS, 24);
+        let (pw, ph) = playback_proxy_dimensions(3840, 2160, PreviewFraming::Original);
+        assert_eq!((pw, ph), (480, 270));
+        let (sw, sh) =
+            playback_proxy_dimensions(1920, 1080, PreviewFraming::ShortsCenterCrop { pan: 0.0 });
+        assert_eq!((sw, sh), (270, 480));
+
+        let hw_args = build_video_preview_args_ext(
+            Path::new("clip.mp4"),
+            2.5,
+            480,
+            270,
+            24,
+            PreviewFraming::Original,
+            1920,
+            1080,
+            false,
+            true,
+        );
+        assert!(hw_args.windows(2).any(|w| w == ["-hwaccel", "auto"]));
+        assert!(hw_args.windows(2).any(|w| w == ["-flags", "low_delay"]));
+
+        let tools = Tools::discover(None, None, None);
+        if let Some(ff) = tools.ffmpeg {
+            let out = render_transition_preview(&ff, TransitionPreset::Radial, 0.4, None, None)
+                .expect("transition preview should render");
+            assert!(out.is_file());
+            assert!(std::fs::metadata(&out).unwrap().len() > 500);
+            let _ = std::fs::remove_file(out);
+        }
+    }
+
+    #[test]
+    fn audio_leveling_and_separate_game_music_volumes() {
+        // Companion Short filter with audio leveling ON & custom volumes
+        let specs = vec![(1920, 1080, true, 10.0), (1920, 1080, true, 10.0)];
+        let (fc_on, _, fa_on, _) = build_companion_short_filter_ext(
+            &specs,
+            30,
+            TransitionPreset::QuickFade,
+            0.4,
+            true,
+            0.75,
+            Some(2),
+            0.40,
+            true,
+        );
+        assert!(fc_on.contains("volume=0.75"));
+        assert!(fc_on.contains("volume=0.40"));
+        assert!(fc_on.contains(AUDIO_LEVELING_FILTER));
+        assert_eq!(fa_on.as_deref(), Some("[saout]"));
+
+        // Companion Short filter with audio leveling OFF
+        let (fc_off, _, fa_off, _) = build_companion_short_filter_ext(
+            &specs,
+            30,
+            TransitionPreset::InstantCut,
+            0.4,
+            true,
+            1.0,
+            Some(2),
+            0.35,
+            false,
+        );
+        assert!(!fc_off.contains("loudnorm="));
+        assert_eq!(fa_off.as_deref(), Some("[saout]"));
+
+        // Shorts Remix filter with audio leveling ON
+        let sjob = ShortJob {
+            ffmpeg: PathBuf::from("ffmpeg"),
+            source: PathBuf::from("in.mp4"),
+            info: VideoInfo {
+                duration: 30.0,
+                width: 1920,
+                height: 1080,
+                fps: 30.0,
+                has_audio: true,
+            },
+            segments: vec![ShortSegment { start: 0.0, end: 10.0 }],
+            output_dir: std::env::temp_dir(),
+            framing: FramingMode::CenterCrop,
+            pan: 0.0,
+            transition: TransitionPreset::InstantCut,
+            keep_game_audio: true,
+            game_audio_volume: 0.80,
+            music_path: None,
+            music_volume: 0.35,
+            audio_normalize_enabled: true,
+            encoder: EncoderKind::Libx264,
+        };
+        let (sfc, _, sfa, _) = build_short_filter(&sjob);
+        assert!(sfc.contains("volume=0.80"));
+        assert!(sfc.contains(AUDIO_LEVELING_FILTER));
+        assert_eq!(sfa.as_deref(), Some("[aout]"));
+    }
+
+    #[test]
+    fn scheduled_uploads_validation_plus_one_day_and_metadata_json() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-28T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        // Past date must be rejected
+        assert!(parse_local_schedule_against("2025-01-01", "10:00", now).is_err());
+        // Invalid format must be rejected
+        assert!(parse_local_schedule_against("not-a-date", "10:00", now).is_err());
+        // Future date succeeds and returns RFC3339 UTC ending in Z
+        let future = parse_local_schedule_against("2027-06-15", "18:30", now).unwrap();
+        assert!(future.ends_with('Z'));
+
+        // +1 day helper
+        let (next_d, next_t) = add_one_day_schedule("2026-12-31", "15:45").unwrap();
+        assert_eq!(next_d, "2027-01-01");
+        assert_eq!(next_t, "15:45");
+
+        // Scheduled upload forces privacyStatus = "private" and emits status.publishAt
+        let meta = UploadMetadata {
+            title: "Scheduled Test".to_string(),
+            description: "Desc".to_string(),
+            tags_csv: "gaming, highlights".to_string(),
+            category_id: "20".to_string(),
+            privacy_status: "public".to_string(),
+            is_short: false,
+            music_credit: String::new(),
+            publish_at: Some(future.clone()),
+        };
+        let body = build_video_metadata_json(&meta);
+        assert_eq!(body["status"]["privacyStatus"], "private");
+        assert_eq!(body["status"]["publishAt"], future);
+    }
+
+    #[test]
+    fn saved_presets_crud_built_ins_and_no_credentials() {
+        let builtins = built_in_presets();
+        assert!(builtins.iter().any(|p| p.name == "4K Compilation"));
+        assert!(builtins.iter().any(|p| p.name == "Beat-Synced Montage"));
+
+        let mut cfg = AppConfig::default();
+        cfg.youtube_client_id = "secret-client-id".to_string();
+        cfg.youtube_client_secret = "secret-client-secret".to_string();
+        cfg.youtube_refresh_token = "secret-refresh-token".to_string();
+        cfg.output_preset = OutputPreset::YouTube4K;
+        cfg.transition = TransitionPreset::Radial;
+        cfg.game_audio_volume = 0.85;
+        cfg.music_volume = 0.45;
+        cfg.audio_normalize_enabled = true;
+
+        let mut list: Vec<SetupPreset> = Vec::new();
+        save_user_preset(&mut list, "My Arena Setup", &cfg).unwrap();
+        assert_eq!(list.len(), 1);
+
+        // Serialized preset JSON must never contain credentials
+        let json = serde_json::to_string(&list[0]).unwrap();
+        assert!(!json.contains("secret-client-id"));
+        assert!(!json.contains("secret-client-secret"));
+        assert!(!json.contains("secret-refresh-token"));
+
+        // Cannot overwrite built-in preset
+        assert!(save_user_preset(&mut list, "4K Compilation", &cfg).is_err());
+
+        // Rename & apply
+        rename_user_preset(&mut list, "My Arena Setup", "Arena 4K").unwrap();
+        assert_eq!(list[0].name, "Arena 4K");
+
+        let mut target = AppConfig::default();
+        target.youtube_refresh_token = "keep-my-token".to_string();
+        list[0].apply_to_config(&mut target);
+        assert_eq!(target.output_preset, OutputPreset::YouTube4K);
+        assert_eq!(target.transition, TransitionPreset::Radial);
+        assert_eq!(target.youtube_refresh_token, "keep-my-token");
+
+        // Delete
+        assert!(delete_user_preset(&mut list, "Arena 4K"));
+        assert!(list.is_empty());
+    }
+
+    #[test]
+    fn cancel_render_aborts_cleanly_without_archiving_clips() {
+        let tools = Tools::discover(None, None, None);
+        let (Some(ff), Some(fp)) = (tools.ffmpeg, tools.ffprobe) else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("clipfarm_cancel_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out_dir = dir.join("_compiled");
+        let arch_dir = dir.join("_used");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let clip = dir.join("clip1.mp4");
+        let status = crate::ffmpeg::cmd_no_window(&ff)
+            .args([
+                "-y", "-f", "lavfi", "-i", "color=c=blue:s=320x180:d=1",
+                "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", "1",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+            ])
+            .arg(&clip)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let cancel = Arc::new(AtomicBool::new(true));
+        let job = StitchJob {
+            ffmpeg: ff,
+            ffprobe: fp,
+            segments: vec![ClipSegment {
+                path: clip.clone(),
+                trim_start: 0.0,
+                trim_end: 1.0,
+            }],
+            clips_root: dir.clone(),
+            output_dir: out_dir.clone(),
+            archive_dir: arch_dir.clone(),
+            output_preset: OutputPreset::Original,
+            crop_ultrawide_16_9: false,
+            encoder: EncoderKind::Libx264,
+            transition: TransitionPreset::InstantCut,
+            transition_dur: 0.4,
+            outro_secs: 0,
+            mute_game_audio: false,
+            music_path: None,
+            move_to_archive: true,
+            output_label: "cancelled_test".to_string(),
+            render_companion_short: false,
+            companion_short_max_secs: 60,
+            companion_short_ai: None,
+            kill_montage: None,
+            chapter_config: Default::default(),
+            game_audio_volume: 1.0,
+            music_volume: 0.35,
+            audio_normalize_enabled: true,
+            cancel: Some(cancel),
+        };
+
+        let res = run_stitch(&job, |_, _| {});
+        assert!(res.is_err());
+        assert!(res.unwrap_err().to_lowercase().contains("cancel"));
+        // Clip must STILL be in source folder (not archived)
+        assert!(clip.is_file());
+        assert!(!arch_dir.join("clip1.mp4").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_notice_semver_and_github_json_parsing() {
+        assert_eq!(parse_semver("v0.6.0"), Some((0, 6, 0)));
+        assert_eq!(parse_semver("0.6.1"), Some((0, 6, 1)));
+        assert!(is_newer_version("0.6.0", "v0.6.1"));
+        assert!(is_newer_version("0.6.0", "v1.0.0"));
+        assert!(!is_newer_version("0.6.0", "v0.6.0"));
+        assert!(!is_newer_version("0.6.0", "v0.5.0"));
+
+        let newer_json = r#"{
+            "tag_name": "v0.6.1",
+            "name": "ClipFarm v0.6.1",
+            "html_url": "https://github.com/Duceowen/ClipFarm/releases/tag/v0.6.1",
+            "draft": false,
+            "prerelease": false
+        }"#;
+        let info = parse_latest_release_json(newer_json, "0.6.0").expect("should detect update");
+        assert_eq!(info.latest_tag, "v0.6.1");
+        assert!(info.release_url.contains("v0.6.1"));
+
+        let draft_json = r#"{
+            "tag_name": "v0.7.0",
+            "html_url": "https://github.com/Duceowen/ClipFarm/releases/tag/v0.7.0",
+            "draft": true,
+            "prerelease": false
+        }"#;
+        assert!(parse_latest_release_json(draft_json, "0.6.0").is_none());
+    }
+
+    #[test]
+    fn connected_metadata_sync_carries_over_unedited_fields() {
+        let mut yt = YouTubeUi::new();
+        yt.sync_from_thumbnail_maker(
+            Some("Epic Highlight Reel"),
+            Some("gaming, highlights, montage"),
+            Some("Watch till the end!"),
+        );
+        assert_eq!(yt.current_title(), "Epic Highlight Reel");
+        assert_eq!(yt.current_tags(), "gaming, highlights, montage");
+        assert_eq!(yt.current_description(), "Watch till the end!");
     }
 }

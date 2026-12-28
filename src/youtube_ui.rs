@@ -6,16 +6,18 @@ use crate::config::AppConfig;
 use crate::ffmpeg::reveal_file_in_explorer;
 use crate::library::{fmt_dur, human_size, CompiledVideoEntry, SavedThumbEntry};
 use crate::theme::{
-    banner_frame, card_frame, format_eta, pill, primary_cta, step_header, studio_progress_bar,
-    ACCENT, COLOR_AI, COLOR_ERR, COLOR_INFO, COLOR_OK, COLOR_WARN, TEXT_MAIN, TEXT_MUTED,
+    banner_frame, card_frame, draw_scroll_overflow_cue, elevated_card_frame, format_eta, pill,
+    primary_cta, secondary_button, step_header, studio_progress_bar, ACCENT, COLOR_AI, COLOR_ERR,
+    COLOR_INFO, COLOR_OK, COLOR_WARN, TEXT_MAIN, TEXT_MUTED,
 };
 use crate::youtube::{
-    default_title_from_path, detect_matching_thumbnail, format_clipboard_bundle, format_description,
-    generate_seo_with_fallback, open_url_in_browser, parse_and_clamp_tags, raw_tags_char_count,
-    run_oauth_sign_in, title_parrots_filename, upload_video_resumable, OAuthSignInResult,
-    SeoSuggestion, UploadMetadata, UploadProgress, UploadSuccess, GOOGLE_CLOUD_YOUTUBE_API_URL,
-    POPULAR_GAME_PRESETS, YOUTUBE_CATEGORIES, YOUTUBE_PRIVACIES, YOUTUBE_STUDIO_UPLOAD_URL,
-    YOUTUBE_TAGS_MAX_CHARS, YOUTUBE_TITLE_MAX_CHARS,
+    add_one_day_schedule, default_future_local_schedule, default_title_from_path,
+    detect_matching_thumbnail, format_clipboard_bundle, format_description, generate_offline_seo,
+    generate_seo_with_fallback, open_url_in_browser, parse_and_clamp_tags, parse_local_schedule,
+    raw_tags_char_count, run_oauth_sign_in, title_parrots_filename, upload_video_resumable,
+    OAuthSignInResult, SeoSuggestion, UploadMetadata, UploadProgress, UploadSuccess,
+    GOOGLE_CLOUD_YOUTUBE_API_URL, POPULAR_GAME_PRESETS, YOUTUBE_CATEGORIES, YOUTUBE_PRIVACIES,
+    YOUTUBE_STUDIO_UPLOAD_URL, YOUTUBE_TAGS_MAX_CHARS, YOUTUBE_TITLE_MAX_CHARS,
 };
 use eframe::egui::{self, Color32, RichText};
 use std::path::PathBuf;
@@ -28,10 +30,25 @@ pub enum YouTubeAction {
     ConfigChanged,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UploadTarget {
+    Main,
+    Short,
+}
+
+#[derive(Debug, Clone)]
+enum ItemUploadState {
+    Idle,
+    Uploading,
+    Succeeded(UploadSuccess),
+    Failed(String),
+}
+
 enum YtEvent {
     OAuthFinished(Result<OAuthSignInResult, String>),
-    UploadProgress(UploadProgress),
-    UploadFinished(Result<UploadSuccess, String>),
+    UploadProgress(UploadTarget, UploadProgress),
+    UploadFinished(UploadTarget, Result<UploadSuccess, String>),
+    BatchDone,
     SeoFinished(SeoSuggestion),
 }
 
@@ -74,6 +91,36 @@ pub struct YouTubeUi {
     upload_stage: String,
     upload_error: Option<String>,
     last_success: Option<UploadSuccess>,
+
+    // Scheduled publish (main video)
+    schedule_enabled: bool,
+    schedule_date: String,
+    schedule_time: String,
+
+    // Paired Companion Short state
+    short_video_path: Option<PathBuf>,
+    short_thumbnail_path: Option<PathBuf>,
+    short_include_in_upload: bool,
+    short_inherit_metadata: bool,
+    short_title: String,
+    short_description: String,
+    short_tags_csv: String,
+    short_privacy: String,
+    short_schedule_enabled: bool,
+    short_schedule_plus_one_day: bool,
+    short_schedule_date: String,
+    short_schedule_time: String,
+    main_item_state: ItemUploadState,
+    short_item_state: ItemUploadState,
+    active_upload_target: Option<UploadTarget>,
+
+    // Connected metadata sync with Thumbnail Maker (non-destructive)
+    user_edited_title: bool,
+    user_edited_tags: bool,
+    user_edited_description: bool,
+    pending_sync_title: Option<String>,
+    pending_sync_tags: Option<String>,
+    pending_sync_description: Option<String>,
 }
 
 impl YouTubeUi {
@@ -108,6 +155,30 @@ impl YouTubeUi {
             upload_stage: String::new(),
             upload_error: None,
             last_success: None,
+            schedule_enabled: false,
+            schedule_date: default_future_local_schedule().0,
+            schedule_time: default_future_local_schedule().1,
+            short_video_path: None,
+            short_thumbnail_path: None,
+            short_include_in_upload: true,
+            short_inherit_metadata: true,
+            short_title: String::new(),
+            short_description: String::new(),
+            short_tags_csv: String::new(),
+            short_privacy: String::new(),
+            short_schedule_enabled: false,
+            short_schedule_plus_one_day: true,
+            short_schedule_date: default_future_local_schedule().0,
+            short_schedule_time: default_future_local_schedule().1,
+            main_item_state: ItemUploadState::Idle,
+            short_item_state: ItemUploadState::Idle,
+            active_upload_target: None,
+            user_edited_title: false,
+            user_edited_tags: false,
+            user_edited_description: false,
+            pending_sync_title: None,
+            pending_sync_tags: None,
+            pending_sync_description: None,
         }
     }
 
@@ -118,6 +189,96 @@ impl YouTubeUi {
     /// Automatically attach a freshly saved thumbnail from Thumbnail Maker.
     pub fn set_thumbnail(&mut self, thumb_path: PathBuf) {
         self.thumbnail_path = Some(thumb_path);
+    }
+
+    /// Attach a freshly saved 9:16 companion Short thumbnail from Thumbnail Maker.
+    pub fn set_short_thumbnail(&mut self, thumb_path: PathBuf) {
+        self.short_thumbnail_path = Some(thumb_path);
+    }
+
+    /// Current upload title / tags / description for sharing back with Thumbnail Maker.
+    pub fn current_title(&self) -> &str {
+        &self.title
+    }
+    pub fn current_tags(&self) -> &str {
+        &self.tags_csv
+    }
+    pub fn current_description(&self) -> &str {
+        &self.description
+    }
+
+    /// Sync metadata from Thumbnail Maker without silently overwriting text the user
+    /// manually typed on the YouTube Upload page.
+    pub fn sync_from_thumbnail_maker(
+        &mut self,
+        title: Option<&str>,
+        tags: Option<&str>,
+        description: Option<&str>,
+    ) {
+        if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+            if !self.user_edited_title || self.title.trim().is_empty() {
+                self.title = t.to_string();
+                self.pending_sync_title = None;
+            } else if self.title.trim() != t {
+                self.pending_sync_title = Some(t.to_string());
+            }
+        }
+        if let Some(tg) = tags.map(str::trim).filter(|s| !s.is_empty()) {
+            if !self.user_edited_tags || self.tags_csv.trim().is_empty() {
+                self.tags_csv = tg.to_string();
+                self.pending_sync_tags = None;
+            } else if self.tags_csv.trim() != tg {
+                self.pending_sync_tags = Some(tg.to_string());
+            }
+        }
+        if let Some(d) = description.map(str::trim).filter(|s| !s.is_empty()) {
+            if !self.user_edited_description || self.description.trim().is_empty() {
+                self.description = d.to_string();
+                self.pending_sync_description = None;
+            } else if self.description.trim() != d {
+                self.pending_sync_description = Some(d.to_string());
+            }
+        }
+    }
+
+    /// Load a paired Main 16:9 video + Companion 9:16 Short together.
+    pub fn load_paired_videos(
+        &mut self,
+        main_video: PathBuf,
+        companion_short: PathBuf,
+        suggested_title: Option<String>,
+        suggested_tags: Option<String>,
+        music_credit: Option<String>,
+    ) {
+        self.load_video(main_video, false, suggested_title, suggested_tags, music_credit);
+        self.attach_companion_short(companion_short);
+    }
+
+    fn attach_companion_short(&mut self, short_path: PathBuf) {
+        self.short_thumbnail_path = detect_matching_thumbnail(&short_path);
+        self.short_video_path = Some(short_path);
+        self.short_include_in_upload = true;
+        self.short_inherit_metadata = true;
+        self.short_item_state = ItemUploadState::Idle;
+    }
+
+    fn check_auto_pair(&mut self, video_path: &std::path::Path) {
+        if let Some(pair) = crate::pairing::load_pair_for_video(video_path) {
+            if pair.main_video == video_path {
+                self.attach_companion_short(pair.companion_short);
+            } else if pair.companion_short == video_path {
+                // User opened the Short directly — promote main + keep short paired
+                self.thumbnail_path = detect_matching_thumbnail(&pair.main_video);
+                self.video_path = Some(pair.main_video.clone());
+                self.is_short = false;
+                self.chapters = crate::chapters::load_chapters_sidecar(&pair.main_video).unwrap_or_default();
+                self.attach_companion_short(pair.companion_short);
+            }
+        } else {
+            self.short_video_path = None;
+            self.short_thumbnail_path = None;
+            self.short_item_state = ItemUploadState::Idle;
+        }
     }
 
     /// Pre-load a video into the YouTube Upload tab from Stitcher, Shorts Remix, or My Videos.
@@ -152,9 +313,19 @@ impl YouTubeUi {
         } else {
             crate::chapters::load_chapters_sidecar(&video_path).unwrap_or_default()
         };
+        let vp_for_pair = video_path.clone();
         self.video_path = Some(video_path);
         self.upload_error = None;
         self.last_success = None;
+        self.main_item_state = ItemUploadState::Idle;
+        self.short_item_state = ItemUploadState::Idle;
+        self.user_edited_title = false;
+        self.user_edited_tags = false;
+        self.user_edited_description = false;
+        self.pending_sync_title = None;
+        self.pending_sync_tags = None;
+        self.pending_sync_description = None;
+        self.check_auto_pair(&vp_for_pair);
     }
 
     /// Explicitly set chapters text (e.g. immediately after stitching).
@@ -172,16 +343,155 @@ impl YouTubeUi {
         )
     }
 
+    fn main_publish_at(&self) -> Result<Option<String>, String> {
+        if !self.schedule_enabled {
+            return Ok(None);
+        }
+        parse_local_schedule(&self.schedule_date, &self.schedule_time).map(Some)
+    }
+
+    fn short_publish_at(&self) -> Result<Option<String>, String> {
+        if !self.short_schedule_enabled {
+            return Ok(None);
+        }
+        if self.short_schedule_plus_one_day && self.schedule_enabled {
+            let (d, t) = add_one_day_schedule(&self.schedule_date, &self.schedule_time)?;
+            parse_local_schedule(&d, &t).map(Some)
+        } else {
+            parse_local_schedule(&self.short_schedule_date, &self.short_schedule_time).map(Some)
+        }
+    }
+
     fn current_metadata(&self, config: &AppConfig) -> UploadMetadata {
+        let publish_at = self.main_publish_at().ok().flatten();
         UploadMetadata {
             title: self.title.clone(),
             description: self.effective_description(),
             tags_csv: self.tags_csv.clone(),
             category_id: config.youtube_default_category.clone(),
-            privacy_status: config.youtube_default_privacy.clone(),
+            privacy_status: if publish_at.is_some() {
+                "private".to_string()
+            } else {
+                config.youtube_default_privacy.clone()
+            },
             is_short: self.is_short,
             music_credit: self.music_credit.clone(),
+            publish_at,
         }
+    }
+
+    fn companion_short_metadata(&self, config: &AppConfig) -> UploadMetadata {
+        let publish_at = self.short_publish_at().ok().flatten();
+        let title = if self.short_inherit_metadata || self.short_title.trim().is_empty() {
+            self.title.clone()
+        } else {
+            self.short_title.clone()
+        };
+        let description = if self.short_inherit_metadata || self.short_description.trim().is_empty() {
+            self.description.clone()
+        } else {
+            self.short_description.clone()
+        };
+        let tags_csv = if self.short_inherit_metadata || self.short_tags_csv.trim().is_empty() {
+            self.tags_csv.clone()
+        } else {
+            self.short_tags_csv.clone()
+        };
+        let privacy_status = if publish_at.is_some() {
+            "private".to_string()
+        } else if self.short_inherit_metadata || self.short_privacy.trim().is_empty() {
+            config.youtube_default_privacy.clone()
+        } else {
+            self.short_privacy.clone()
+        };
+        UploadMetadata {
+            title,
+            description,
+            tags_csv,
+            category_id: config.youtube_default_category.clone(),
+            privacy_status,
+            is_short: true,
+            music_credit: self.music_credit.clone(),
+            publish_at,
+        }
+    }
+
+    fn start_upload_items(
+        &mut self,
+        config: &AppConfig,
+        upload_main: bool,
+        upload_short: bool,
+    ) {
+        let mut queue: Vec<(UploadTarget, PathBuf, Option<PathBuf>, UploadMetadata)> = Vec::new();
+        if upload_main {
+            if let Some(vp) = self.video_path.clone().filter(|p| p.is_file()) {
+                self.main_item_state = ItemUploadState::Uploading;
+                queue.push((
+                    UploadTarget::Main,
+                    vp,
+                    self.thumbnail_path.clone(),
+                    self.current_metadata(config),
+                ));
+            }
+        }
+        if upload_short {
+            if let Some(sp) = self.short_video_path.clone().filter(|p| p.is_file()) {
+                self.short_item_state = ItemUploadState::Uploading;
+                queue.push((
+                    UploadTarget::Short,
+                    sp,
+                    self.short_thumbnail_path.clone(),
+                    self.companion_short_metadata(config),
+                ));
+            }
+        }
+        if queue.is_empty() {
+            return;
+        }
+
+        self.uploading = true;
+        self.upload_error = None;
+        self.upload_bytes_sent = 0;
+        self.upload_total_bytes = std::fs::metadata(&queue[0].1).map(|m| m.len()).unwrap_or(0);
+        self.upload_speed_bps = 0.0;
+        self.upload_fraction = 0.01;
+        self.upload_eta_secs = None;
+        self.upload_stage = "Starting upload...".to_string();
+        self.upload_cancel = Arc::new(AtomicBool::new(false));
+        self.active_upload_target = Some(queue[0].0);
+
+        let cancel = self.upload_cancel.clone();
+        let cid = config.youtube_client_id.clone();
+        let csec = config.youtube_client_secret.clone();
+        let rtok = config.youtube_refresh_token.clone();
+        let tx = self.tx.clone();
+
+        std::thread::spawn(move || {
+            for (target, vp, thumb, meta) in queue {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = tx.send(YtEvent::UploadFinished(
+                        target,
+                        Err("Upload cancelled.".to_string()),
+                    ));
+                    continue;
+                }
+                let tx_prog = tx.clone();
+                let res = upload_video_resumable(
+                    &cid,
+                    &csec,
+                    &rtok,
+                    &vp,
+                    thumb.as_deref(),
+                    &meta,
+                    &cancel,
+                    move |p| {
+                        let _ = tx_prog.send(YtEvent::UploadProgress(target, p));
+                    },
+                );
+                let _ = tx.send(YtEvent::UploadFinished(target, res));
+            }
+            let _ = tx.send(YtEvent::BatchDone);
+        });
     }
 
     fn poll(&mut self, config: &mut AppConfig) -> Vec<YouTubeAction> {
@@ -208,7 +518,8 @@ impl YouTubeUi {
                         }
                     }
                 }
-                YtEvent::UploadProgress(p) => {
+                YtEvent::UploadProgress(target, p) => {
+                    self.active_upload_target = Some(target);
                     self.upload_bytes_sent = p.bytes_sent;
                     self.upload_total_bytes = p.total_bytes;
                     self.upload_speed_bps = p.speed_bps;
@@ -240,23 +551,45 @@ impl YouTubeUi {
                     };
                     actions.push(YouTubeAction::Status(self.seo_note.clone(), false));
                 }
-                YtEvent::UploadFinished(res) => {
-                    self.uploading = false;
+                YtEvent::UploadFinished(target, res) => {
+                    let label = match target {
+                        UploadTarget::Main => "Main video",
+                        UploadTarget::Short => "Companion Short",
+                    };
                     match res {
                         Ok(ok) => {
-                            self.upload_error = None;
                             let msg = format!(
-                                "Uploaded to YouTube! Video ID: {} ({})",
+                                "{label} uploaded! Video ID: {} ({})",
                                 ok.video_id, ok.privacy_status
                             );
-                            self.last_success = Some(ok);
+                            match target {
+                                UploadTarget::Main => {
+                                    self.main_item_state = ItemUploadState::Succeeded(ok.clone());
+                                    self.last_success = Some(ok);
+                                }
+                                UploadTarget::Short => {
+                                    self.short_item_state = ItemUploadState::Succeeded(ok);
+                                }
+                            }
                             actions.push(YouTubeAction::Status(msg, false));
                         }
                         Err(e) => {
-                            self.upload_error = Some(e.clone());
-                            actions.push(YouTubeAction::Status(e, true));
+                            match target {
+                                UploadTarget::Main => {
+                                    self.main_item_state = ItemUploadState::Failed(e.clone());
+                                    self.upload_error = Some(e.clone());
+                                }
+                                UploadTarget::Short => {
+                                    self.short_item_state = ItemUploadState::Failed(e.clone());
+                                }
+                            }
+                            actions.push(YouTubeAction::Status(format!("{label}: {e}"), true));
                         }
                     }
+                }
+                YtEvent::BatchDone => {
+                    self.uploading = false;
+                    self.active_upload_target = None;
                 }
             }
         }
@@ -273,8 +606,9 @@ impl YouTubeUi {
     ) -> Vec<YouTubeAction> {
         let mut actions = self.poll(config);
 
-        egui::ScrollArea::vertical()
+        let scroll_out = egui::ScrollArea::vertical()
             .id_salt("youtube_upload_scroll")
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 // Header row
@@ -701,11 +1035,45 @@ impl YouTubeUi {
                             }
                         });
                     });
-                    ui.add(
+                    if self.pending_sync_title.is_some()
+                        || self.pending_sync_tags.is_some()
+                        || self.pending_sync_description.is_some()
+                    {
+                        banner_frame(COLOR_INFO).show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                pill(ui, "Sync", COLOR_INFO);
+                                ui.label(
+                                    RichText::new("Newer title/tags from Thumbnail Maker available (your manual edits were kept).")
+                                        .size(11.5)
+                                        .color(TEXT_MAIN),
+                                );
+                                if ui.small_button("Apply to Upload").clicked() {
+                                    if let Some(t) = self.pending_sync_title.take() {
+                                        self.title = t;
+                                    }
+                                    if let Some(tg) = self.pending_sync_tags.take() {
+                                        self.tags_csv = tg;
+                                    }
+                                    if let Some(d) = self.pending_sync_description.take() {
+                                        self.description = d;
+                                    }
+                                }
+                                if ui.small_button("Dismiss").clicked() {
+                                    self.pending_sync_title = None;
+                                    self.pending_sync_tags = None;
+                                    self.pending_sync_description = None;
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                    }
+                    if ui.add(
                         egui::TextEdit::singleline(&mut self.title)
                             .desired_width(f32::INFINITY)
                             .hint_text("Enter your YouTube video title..."),
-                    );
+                    ).changed() {
+                        self.user_edited_title = true;
+                    }
 
                     if !self.suggested_titles.is_empty() {
                         ui.add_space(4.0);
@@ -753,12 +1121,14 @@ impl YouTubeUi {
                             }
                         });
                     });
-                    ui.add(
+                    if ui.add(
                         egui::TextEdit::multiline(&mut self.description)
                             .desired_width(f32::INFINITY)
                             .desired_rows(4)
                             .hint_text("Write your video description... (music credit & #Shorts are appended automatically)"),
-                    );
+                    ).changed() {
+                        self.user_edited_description = true;
+                    }
 
                     if !self.is_short {
                         ui.add_space(6.0);
@@ -842,6 +1212,33 @@ impl YouTubeUi {
                                     false,
                                 ));
                             }
+                            if ui
+                                .add(secondary_button("Suggest Tags"))
+                                .on_hover_text("Generate game-aware YouTube tags (automatically kept within 500 chars)")
+                                .clicked()
+                            {
+                                let fname = self
+                                    .video_path
+                                    .as_ref()
+                                    .and_then(|p| p.file_name())
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("video.mp4");
+                                let seo = generate_offline_seo(
+                                    &config.youtube_game,
+                                    fname,
+                                    self.is_short,
+                                    &config.ai_vibe_hint,
+                                    if self.is_short { "Shorts" } else { "1080p" },
+                                );
+                                if !seo.tags_csv.trim().is_empty() {
+                                    self.tags_csv = seo.tags_csv;
+                                    self.user_edited_tags = false;
+                                    actions.push(YouTubeAction::Status(
+                                        "Suggested game-aware tags (<= 500 chars).".to_string(),
+                                        false,
+                                    ));
+                                }
+                            }
                         });
                     });
                     ui.add(
@@ -853,6 +1250,213 @@ impl YouTubeUi {
                     ui.add_space(6.0);
 
                 });
+
+                ui.add_space(8.0);
+
+                // Scheduled Publish (Local Time)
+                card_frame().show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(
+                            &mut self.schedule_enabled,
+                            RichText::new("Schedule publish date & time (local time)").strong(),
+                        );
+                        if self.schedule_enabled {
+                            pill(ui, "Sets visibility to Private until publish time", COLOR_INFO);
+                        }
+                    });
+                    if self.schedule_enabled {
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Date (YYYY-MM-DD):");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.schedule_date)
+                                    .desired_width(110.0)
+                                    .hint_text("2026-12-30"),
+                            );
+                            ui.label("Time (24h HH:MM):");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.schedule_time)
+                                    .desired_width(72.0)
+                                    .hint_text("18:00"),
+                            );
+                        });
+                        match self.main_publish_at() {
+                            Ok(Some(utc)) => {
+                                ui.label(
+                                    RichText::new(format!("Scheduled UTC: {utc} (privacyStatus: private)"))
+                                        .size(11.0)
+                                        .color(COLOR_OK),
+                                );
+                            }
+                            Err(msg) => {
+                                ui.label(RichText::new(msg).size(11.5).color(COLOR_ERR));
+                            }
+                            Ok(None) => {}
+                        }
+                    }
+                });
+
+                // Paired Companion Short card (when a .pair.json sidecar or paired render is loaded)
+                if let Some(short_path) = self.short_video_path.clone() {
+                    ui.add_space(8.0);
+                    elevated_card_frame().show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            pill(ui, "PAIRED SHORT (9:16)", COLOR_AI);
+                            ui.checkbox(
+                                &mut self.short_include_in_upload,
+                                RichText::new("Upload Companion Short together").strong(),
+                            );
+                            let short_name = short_path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("short.mp4");
+                            ui.label(RichText::new(short_name).size(11.5).color(TEXT_MUTED));
+                            if ui.small_button("Unlink").clicked() {
+                                self.short_video_path = None;
+                                self.short_thumbnail_path = None;
+                                self.short_item_state = ItemUploadState::Idle;
+                            }
+                        });
+
+                        if self.short_include_in_upload {
+                            ui.add_space(4.0);
+                            // Companion Short thumbnail row
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Short Thumbnail:").size(12.0).strong());
+                                if let Some(ref st) = self.short_thumbnail_path {
+                                    let tname = st.file_name().and_then(|s| s.to_str()).unwrap_or("thumb.jpg");
+                                    pill(ui, tname, COLOR_OK);
+                                } else {
+                                    ui.label(RichText::new("None (auto-attaches if saved)").size(11.5).color(TEXT_MUTED));
+                                }
+                                if ui.small_button("Browse Short Thumb...").clicked() && !cfg!(test) {
+                                    if let Some(p) = rfd::FileDialog::new()
+                                        .set_title("Select Companion Short Thumbnail")
+                                        .add_filter("Images", &["jpg", "jpeg", "png"])
+                                        .pick_file()
+                                    {
+                                        self.short_thumbnail_path = Some(p);
+                                    }
+                                }
+                            });
+
+                            ui.add_space(4.0);
+                            ui.checkbox(
+                                &mut self.short_inherit_metadata,
+                                "Inherit title, description, tags, and visibility from Main Video",
+                            );
+                            if !self.short_inherit_metadata {
+                                ui.horizontal(|ui| {
+                                    ui.label("Short Title:");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.short_title)
+                                            .desired_width(f32::INFINITY)
+                                            .hint_text("Leave blank to inherit main title"),
+                                    );
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Short Desc:");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.short_description)
+                                            .desired_width(f32::INFINITY)
+                                            .hint_text("Leave blank to inherit main description"),
+                                    );
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Short Tags:");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.short_tags_csv)
+                                            .desired_width(f32::INFINITY)
+                                            .hint_text("Leave blank to inherit main tags"),
+                                    );
+                                });
+                            }
+
+                            // Companion Short scheduling
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.checkbox(
+                                    &mut self.short_schedule_enabled,
+                                    "Schedule Companion Short separately",
+                                );
+                                if self.short_schedule_enabled && self.schedule_enabled {
+                                    ui.checkbox(
+                                        &mut self.short_schedule_plus_one_day,
+                                        "Publish 1 day after Main Video",
+                                    );
+                                }
+                            });
+                            if self.short_schedule_enabled
+                                && !(self.short_schedule_plus_one_day && self.schedule_enabled)
+                            {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label("Short Date:");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.short_schedule_date)
+                                            .desired_width(110.0),
+                                    );
+                                    ui.label("Short Time:");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.short_schedule_time)
+                                            .desired_width(72.0),
+                                    );
+                                });
+                            }
+                            if self.short_schedule_enabled {
+                                match self.short_publish_at() {
+                                    Ok(Some(utc)) => {
+                                        ui.label(
+                                            RichText::new(format!("Short Scheduled UTC: {utc}"))
+                                                .size(11.0)
+                                                .color(COLOR_OK),
+                                        );
+                                    }
+                                    Err(msg) => {
+                                        ui.label(RichText::new(msg).size(11.5).color(COLOR_ERR));
+                                    }
+                                    Ok(None) => {}
+                                }
+                            }
+
+                            // Per-item results for Paired Upload
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                match &self.main_item_state {
+                                    ItemUploadState::Succeeded(ok) => {
+                                        pill(ui, &format!("Main Uploaded: {}", ok.video_id), COLOR_OK);
+                                        if ui.small_button("Open Main").clicked() {
+                                            open_url_in_browser(&ok.studio_url);
+                                        }
+                                    }
+                                    ItemUploadState::Failed(err) => {
+                                        pill(ui, "Main Failed", COLOR_ERR);
+                                        ui.label(RichText::new(err).size(11.0).color(COLOR_ERR));
+                                    }
+                                    ItemUploadState::Uploading => {
+                                        pill(ui, "Main Uploading...", COLOR_WARN);
+                                    }
+                                    ItemUploadState::Idle => {}
+                                }
+                                match &self.short_item_state {
+                                    ItemUploadState::Succeeded(ok) => {
+                                        pill(ui, &format!("Short Uploaded: {}", ok.video_id), COLOR_OK);
+                                        if ui.small_button("Open Short").clicked() {
+                                            open_url_in_browser(&ok.studio_url);
+                                        }
+                                    }
+                                    ItemUploadState::Failed(err) => {
+                                        pill(ui, "Short Failed", COLOR_ERR);
+                                        ui.label(RichText::new(err).size(11.0).color(COLOR_ERR));
+                                    }
+                                    ItemUploadState::Uploading => {
+                                        pill(ui, "Short Uploading...", COLOR_WARN);
+                                    }
+                                    ItemUploadState::Idle => {}
+                                }
+                            });
+                        }
+                    });
+                }
 
                 ui.add_space(8.0);
 
@@ -1105,58 +1709,51 @@ impl YouTubeUi {
                             self.upload_stage = "Cancelling upload...".to_string();
                         }
                     } else {
+                        let has_paired_short = self.short_include_in_upload
+                            && self.short_video_path.as_ref().map(|p| p.is_file()).unwrap_or(false);
+                        let main_sched_ok = self.main_publish_at().is_ok();
+                        let short_sched_ok = !has_paired_short || self.short_publish_at().is_ok();
+                        let sched_ok = main_sched_ok && short_sched_ok;
                         let can_upload = connected
                             && self.video_path.as_ref().map(|p| p.is_file()).unwrap_or(false)
-                            && !self.signing_in;
-                        ui.horizontal(|ui| {
-                            let resp = ui.add_enabled(
-                                can_upload,
-                                primary_cta("Upload to YouTube", 220.0),
-                            );
+                            && !self.signing_in
+                            && sched_ok;
+
+                        let main_failed = matches!(self.main_item_state, ItemUploadState::Failed(_));
+                        let short_failed = has_paired_short && matches!(self.short_item_state, ItemUploadState::Failed(_));
+                        let any_succeeded = matches!(self.main_item_state, ItemUploadState::Succeeded(_))
+                            || matches!(self.short_item_state, ItemUploadState::Succeeded(_));
+
+                        let cta_label = if has_paired_short {
+                            "Upload Both (Main + Short)"
+                        } else {
+                            "Upload to YouTube"
+                        };
+
+                        ui.horizontal_wrapped(|ui| {
+                            let resp = ui.add_enabled(can_upload, primary_cta(cta_label, 230.0));
                             if resp.clicked() {
-                                if let Some(vp) = self.video_path.clone() {
-                                    self.uploading = true;
-                                    self.upload_error = None;
-                                    self.last_success = None;
-                                    self.upload_bytes_sent = 0;
-                                    self.upload_total_bytes = std::fs::metadata(&vp)
-                                        .map(|m| m.len())
-                                        .unwrap_or(0);
-                                    self.upload_speed_bps = 0.0;
-                                    self.upload_fraction = 0.01;
-                                    self.upload_eta_secs = None;
-                                    self.upload_stage = "Starting upload...".to_string();
-                                    self.upload_cancel = Arc::new(AtomicBool::new(false));
+                                self.last_success = None;
+                                self.main_item_state = ItemUploadState::Idle;
+                                self.short_item_state = ItemUploadState::Idle;
+                                self.start_upload_items(config, true, has_paired_short);
+                            }
 
-                                    let cancel = self.upload_cancel.clone();
-                                    let cid = config.youtube_client_id.clone();
-                                    let csec = config.youtube_client_secret.clone();
-                                    let rtok = config.youtube_refresh_token.clone();
-                                    let thumb = self.thumbnail_path.clone();
-                                    let meta = self.current_metadata(config);
-                                    let tx = self.tx.clone();
-
-                                    std::thread::spawn(move || {
-                                        let tx_prog = tx.clone();
-                                        let res = upload_video_resumable(
-                                            &cid,
-                                            &csec,
-                                            &rtok,
-                                            &vp,
-                                            thumb.as_deref(),
-                                            &meta,
-                                            &cancel,
-                                            move |p| {
-                                                let _ = tx_prog.send(YtEvent::UploadProgress(p));
-                                            },
-                                        );
-                                        let _ = tx.send(YtEvent::UploadFinished(res));
-                                    });
+                            if (main_failed || short_failed) && any_succeeded {
+                                if ui
+                                    .add_enabled(can_upload, secondary_button("Retry Failed Only"))
+                                    .on_hover_text("Retries only the failed video without re-uploading the one that succeeded")
+                                    .clicked()
+                                {
+                                    self.start_upload_items(config, main_failed, short_failed);
                                 }
                             }
+
                             if !can_upload {
                                 let hint = if !connected {
                                     "Sign in with Google above (or use the Fast Path button)"
+                                } else if !sched_ok {
+                                    "Fix scheduled publish date/time (must be in the future)"
                                 } else {
                                     "Select a video file in Step 1 first"
                                 };
@@ -1166,6 +1763,8 @@ impl YouTubeUi {
                     }
                 });
             });
+
+        draw_scroll_overflow_cue(ui, &scroll_out);
 
         actions
     }

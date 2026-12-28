@@ -613,7 +613,10 @@ pub fn run_self_test_shorts() -> i32 {
             pan: 0.0,
             transition: crate::config::TransitionPreset::InstantCut,
             keep_game_audio: true,
+            game_audio_volume: 1.0,
             music_path: None,
+            music_volume: 0.35,
+            audio_normalize_enabled: true,
             encoder,
         };
         let ctl = crate::shorts::JobControl::new();
@@ -688,7 +691,10 @@ pub fn run_self_test_shorts() -> i32 {
                     pan: 0.0,
                     transition: crate::config::TransitionPreset::QuickFade,
                     keep_game_audio: false,
+                    game_audio_volume: 1.0,
                     music_path: Some(music),
+                    music_volume: 0.85,
+                    audio_normalize_enabled: true,
                     encoder,
                 };
                 let ctl = crate::shorts::JobControl::new();

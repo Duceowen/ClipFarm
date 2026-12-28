@@ -438,7 +438,7 @@ impl MusicUi {
         let mut use_req: Option<PathBuf> = None;
         let mut use_short_req: Option<PathBuf> = None;
 
-        egui::ScrollArea::vertical()
+        egui::ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
             .id_salt("music_tab_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -788,7 +788,7 @@ impl MusicUi {
         let playing = self.preview.playing();
 
         let avail = ui.available_height();
-        egui::ScrollArea::vertical()
+        egui::ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
             .id_salt("music_results")
             .max_height((avail * 0.48).max(140.0))
             .show(ui, |ui| {
@@ -954,7 +954,7 @@ impl MusicUi {
         });
 
         // delete_req / reveal_req are declared once before the outer scroll area (see note above).
-        egui::ScrollArea::vertical()
+        egui::ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
             .id_salt("music_library")
             .show(ui, |ui| {
                 if self.library.is_empty() {

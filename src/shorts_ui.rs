@@ -350,6 +350,9 @@ impl ShortsUi {
         let pan = self.pan;
         let transition = self.transition;
         let keep_game_audio = self.keep_game_audio;
+        let game_audio_volume = config.game_audio_volume;
+        let music_volume = config.music_volume;
+        let audio_normalize_enabled = config.audio_normalize_enabled;
         let music_path = self.music_path.clone();
 
         self.player.stop();
@@ -380,7 +383,10 @@ impl ShortsUi {
                 pan,
                 transition,
                 keep_game_audio,
+                game_audio_volume,
                 music_path,
+                music_volume,
+                audio_normalize_enabled,
                 encoder,
             };
             let txp = tx.clone();
@@ -465,7 +471,7 @@ impl ShortsUi {
             .resizable(false)
             .exact_width(316.0)
             .show_inside(ui, |ui| {
-                egui::ScrollArea::vertical()
+                egui::ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                     .id_salt("shorts_preview_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -498,7 +504,7 @@ impl ShortsUi {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show_inside(ui, |ui| {
-                egui::ScrollArea::vertical()
+                egui::ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                     .id_salt("shorts_main_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -752,7 +758,7 @@ impl ShortsUi {
                     None
                 };
 
-                egui::ScrollArea::vertical()
+                egui::ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                     .id_salt("shorts_hl_list")
                     .max_height(260.0)
                     .show(ui, |ui| {

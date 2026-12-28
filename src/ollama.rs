@@ -2358,3 +2358,190 @@ pub fn order_companion_short_clips(
         raw: text,
     })
 }
+
+// ---------------------------------------------------------------------------
+// Local Ollama executable detection, user-triggered launch, & AI trim refinement
+// ---------------------------------------------------------------------------
+
+/// Locate the user's installed Ollama application/executable (Windows & Unix).
+/// Never launches anything automatically — used only to decide whether to show
+/// the "Start Ollama" button when Ollama is offline.
+pub fn find_ollama_executable() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let candidates = [
+                std::path::PathBuf::from(&local)
+                    .join("Programs")
+                    .join("Ollama")
+                    .join("ollama app.exe"),
+                std::path::PathBuf::from(&local)
+                    .join("Programs")
+                    .join("Ollama")
+                    .join("ollama.exe"),
+            ];
+            for c in candidates {
+                if c.is_file() {
+                    return Some(c);
+                }
+            }
+        }
+        if let Ok(pf) = std::env::var("ProgramFiles") {
+            let c = std::path::PathBuf::from(pf).join("Ollama").join("ollama.exe");
+            if c.is_file() {
+                return Some(c);
+            }
+        }
+        if let Ok(path_env) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_env) {
+                let c = dir.join("ollama.exe");
+                if c.is_file() {
+                    return Some(c);
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(path_env) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_env) {
+                let c = dir.join("ollama");
+                if c.is_file() {
+                    return Some(c);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Explicitly launch the user's installed Ollama application (only called on button click).
+pub fn launch_ollama_app() -> Result<(), String> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    let exe = find_ollama_executable()
+        .ok_or_else(|| "Ollama installation not found on this PC.".to_string())?;
+    let name_lower = exe
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut cmd = std::process::Command::new(&exe);
+        if name_lower == "ollama.exe" {
+            cmd.arg("serve").creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+        } else {
+            // "ollama app.exe" is the desktop tray app
+            cmd.creation_flags(DETACHED_PROCESS);
+        }
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed to start Ollama: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = std::process::Command::new(&exe);
+        if name_lower == "ollama" {
+            cmd.arg("serve");
+        }
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed to start Ollama: {e}"))?;
+        Ok(())
+    }
+}
+
+/// Optional AI-assisted dead-space trim refinement.
+/// Samples frames near the heuristic `(start, end)` boundaries and asks Ollama if the
+/// opening or ending still contains menus, loading screens, or idle dead air.
+/// Falls back cleanly to `heuristic` if Ollama is offline, slow, or returns invalid JSON.
+pub fn refine_trim_with_ai(
+    ffmpeg: &std::path::Path,
+    video_path: &std::path::Path,
+    duration: f64,
+    heuristic: (f64, f64),
+    min_keep_secs: f64,
+    ollama_url: &str,
+    model: &str,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> (f64, f64) {
+    let (h_start, h_end) = heuristic;
+    let span = (h_end - h_start).max(0.0);
+    if duration < 3.0 || span < (min_keep_secs + 1.5) || is_cancelled(cancel) {
+        return heuristic;
+    }
+    // Live quick probe before touching frames
+    if list_models(ollama_url, 2).is_err() {
+        return heuristic;
+    }
+
+    // Sample 4 frames across the heuristic range (near start, early, late, near end)
+    let sample_times = [
+        (h_start + 0.25).min(h_end - 0.1),
+        (h_start + span * 0.18).min(h_end - 0.1),
+        (h_start + span * 0.82).min(h_end - 0.1),
+        (h_end - 0.25).max(h_start + 0.1),
+    ];
+    let mut frames = Vec::new();
+    for &t in &sample_times {
+        if let Ok(png) = crate::ffmpeg::grab_frame_png(ffmpeg, video_path, t, Some(320)) {
+            if let Ok(img) = crate::thumbnail::decode_png_rgba(&png) {
+                frames.push(img);
+            }
+        }
+    }
+    if frames.len() < 4 {
+        return heuristic;
+    }
+    let Ok(jpeg) = build_contact_sheet_jpeg(&frames) else {
+        return heuristic;
+    };
+    let prompt = format!(
+        concat!(
+            "You are trimming dead air from a game clip. The 4 numbered tiles show frames at ",
+            "1={:.1}s (start), 2={:.1}s (early), 3={:.1}s (late), 4={:.1}s (end). ",
+            "If tile 1 is a static menu, black screen, or idle pause, suggest trim_start_add_secs (0.0 to 3.0). ",
+            "If tile 4 is a static menu, black screen, or post-action idle, suggest trim_end_sub_secs (0.0 to 3.0). ",
+            "Reply ONLY with JSON: {{\"trim_start_add_secs\": 0.0, \"trim_end_sub_secs\": 0.0}}"
+        ),
+        sample_times[0], sample_times[1], sample_times[2], sample_times[3]
+    );
+
+    let img_slice: [&[u8]; 1] = [jpeg.as_slice()];
+    let Ok(resp) = generate(ollama_url, model, &prompt, &img_slice, 20, cancel, GenOptions { temperature: 0.1, top_p: 0.9, seed: Some(42) }) else {
+        return heuristic;
+    };
+    let Some(v) = extract_json_object(&resp) else {
+        return heuristic;
+    };
+    let add_start = v
+        .get("trim_start_add_secs")
+        .and_then(|x| x.as_f64())
+        .unwrap_or(0.0)
+        .clamp(0.0, 3.0);
+    let sub_end = v
+        .get("trim_end_sub_secs")
+        .and_then(|x| x.as_f64())
+        .unwrap_or(0.0)
+        .clamp(0.0, 3.0);
+
+    let new_start = (h_start + add_start).clamp(0.0, duration);
+    let new_end = (h_end - sub_end).clamp(0.0, duration);
+    if new_end - new_start >= min_keep_secs.max(1.0) {
+        (new_start, new_end)
+    } else {
+        heuristic
+    }
+}

@@ -75,6 +75,9 @@ pub struct UploadMetadata {
     pub privacy_status: String,
     pub is_short: bool,
     pub music_credit: String,
+    /// Optional RFC 3339 UTC timestamp for scheduled publishing (e.g. "2026-12-29T18:00:00Z").
+    /// When set, YouTube Data API requires `privacyStatus` to be `"private"`.
+    pub publish_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -263,6 +266,58 @@ pub fn format_description(description: &str, music_credit: &str, is_short: bool,
     out
 }
 
+
+/// Parse a local date (`YYYY-MM-DD`) and 24-hour time (`HH:MM`) into an RFC 3339 UTC timestamp
+/// for YouTube `status.publishAt`. Rejects invalid formats or timestamps in the past.
+pub fn parse_local_schedule(date_str: &str, time_str: &str) -> Result<String, String> {
+    parse_local_schedule_against(date_str, time_str, chrono::Utc::now())
+}
+
+/// Testable core for `parse_local_schedule` comparing against an explicit `now_utc`.
+pub fn parse_local_schedule_against(
+    date_str: &str,
+    time_str: &str,
+    now_utc: chrono::DateTime<chrono::Utc>,
+) -> Result<String, String> {
+    use chrono::{Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
+
+    let d = NaiveDate::parse_from_str(date_str.trim(), "%Y-%m-%d")
+        .map_err(|_| "Enter date as YYYY-MM-DD (e.g. 2026-12-30).".to_string())?;
+    let t = NaiveTime::parse_from_str(time_str.trim(), "%H:%M")
+        .or_else(|_| NaiveTime::parse_from_str(time_str.trim(), "%H:%M:%S"))
+        .map_err(|_| "Enter time as 24-hour HH:MM (e.g. 15:30).".to_string())?;
+
+    let naive = NaiveDateTime::new(d, t);
+    let local_dt = Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .ok_or_else(|| "That local date/time is invalid (DST gap). Pick another time.".to_string())?;
+    let utc_dt = local_dt.with_timezone(&chrono::Utc);
+    if utc_dt <= now_utc {
+        return Err("Scheduled publish time must be in the future.".to_string());
+    }
+    Ok(utc_dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+}
+
+/// Return a `(YYYY-MM-DD, HH:MM)` pair exactly one day after the given local date & time.
+pub fn add_one_day_schedule(date_str: &str, time_str: &str) -> Result<(String, String), String> {
+    use chrono::{Duration, NaiveDate, NaiveTime};
+    let d = NaiveDate::parse_from_str(date_str.trim(), "%Y-%m-%d")
+        .map_err(|_| "Invalid base date (expected YYYY-MM-DD).".to_string())?;
+    let t = NaiveTime::parse_from_str(time_str.trim(), "%H:%M")
+        .or_else(|_| NaiveTime::parse_from_str(time_str.trim(), "%H:%M:%S"))
+        .map_err(|_| "Invalid base time (expected HH:MM).".to_string())?;
+    let next_d = d + Duration::days(1);
+    Ok((next_d.format("%Y-%m-%d").to_string(), t.format("%H:%M").to_string()))
+}
+
+/// Default local schedule string 2 hours from now rounded up to the next half-hour.
+pub fn default_future_local_schedule() -> (String, String) {
+    use chrono::{Duration, Local};
+    let dt = Local::now() + Duration::hours(2);
+    (dt.format("%Y-%m-%d").to_string(), dt.format("%H:00").to_string())
+}
+
 /// Build the YouTube Data API v3 `videos.insert` metadata JSON body.
 pub fn build_video_metadata_json(meta: &UploadMetadata) -> Value {
     let title_trimmed = meta.title.trim();
@@ -284,11 +339,30 @@ pub fn build_video_metadata_json(meta: &UploadMetadata) -> Value {
         }
     };
 
-    let privacy = match meta.privacy_status.trim().to_ascii_lowercase().as_str() {
-        "public" => "public",
-        "unlisted" => "unlisted",
-        _ => "private",
+    let publish_at = meta
+        .publish_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    // YouTube Data API v3 requires privacyStatus = "private" whenever status.publishAt is set.
+    let privacy = if publish_at.is_some() {
+        "private"
+    } else {
+        match meta.privacy_status.trim().to_ascii_lowercase().as_str() {
+            "public" => "public",
+            "unlisted" => "unlisted",
+            _ => "private",
+        }
     };
+
+    let mut status = json!({
+        "privacyStatus": privacy,
+        "selfDeclaredMadeForKids": false,
+    });
+    if let Some(ts) = publish_at {
+        status["publishAt"] = json!(ts);
+    }
 
     json!({
         "snippet": {
@@ -297,10 +371,7 @@ pub fn build_video_metadata_json(meta: &UploadMetadata) -> Value {
             "tags": tags,
             "categoryId": category_id,
         },
-        "status": {
-            "privacyStatus": privacy,
-            "selfDeclaredMadeForKids": false,
-        }
+        "status": status,
     })
 }
 

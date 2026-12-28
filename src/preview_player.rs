@@ -1,9 +1,13 @@
-//! In-app playable video preview using ffmpeg raw rgb24 frame streaming + synced ffplay audio.
-//! Cleanly kills child processes on pause, seek, source change, tab change, and Drop.
+//! Smooth in-app playable video preview using off-thread FFmpeg decoding with hardware
+//! acceleration (automatic software fallback), lower-resolution playback proxy scaling,
+//! real frame pacing + late-frame dropping, non-blocking seeks, and synced ffplay audio.
+use crate::config::TransitionPreset;
 use crate::ffmpeg::{cmd_no_window, Tools, VideoInfo};
 use crate::library::fmt_ts;
 use crate::theme::{ACCENT, BG_OBSIDIAN, BORDER_SUBTLE, CARD_BG_ALT, TEXT_MAIN, TEXT_MUTED};
-use eframe::egui::{self, Color32, ColorImage, CornerRadius, RichText, Stroke, TextureHandle, TextureOptions, Vec2};
+use eframe::egui::{
+    self, Color32, ColorImage, CornerRadius, RichText, Stroke, TextureHandle, TextureOptions, Vec2,
+};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
@@ -11,15 +15,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub const PREVIEW_FPS: u32 = 18;
+pub const PREVIEW_FPS: u32 = 24;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PreviewFraming {
-    /// Original aspect ratio scaled into <= 640x360.
+    /// Original aspect ratio scaled into <= 640x360 (still) or <= 480x270 (streaming proxy).
     Original,
-    /// 9:16 vertical center-crop with horizontal pan (-1.0..=1.0), scaled to 360x640.
+    /// 9:16 vertical center-crop with horizontal pan (-1.0..=1.0).
     ShortsCenterCrop { pan: f32 },
-    /// 9:16 vertical blurred background with centered source, scaled to 360x640.
+    /// 9:16 vertical blurred background with centered source.
     ShortsBlurredBg,
 }
 
@@ -33,7 +37,7 @@ impl PreviewFraming {
     }
 }
 
-/// Compute even target dimensions for the preview stream.
+/// Compute even target dimensions for high-detail preview stills (<= 640x360 / 360x640).
 pub fn preview_dimensions(src_w: u32, src_h: u32, framing: PreviewFraming) -> (u32, u32) {
     match framing {
         PreviewFraming::ShortsCenterCrop { .. } | PreviewFraming::ShortsBlurredBg => (360, 640),
@@ -42,6 +46,25 @@ pub fn preview_dimensions(src_w: u32, src_h: u32, framing: PreviewFraming) -> (u
             let sh = if src_h == 0 { 720 } else { src_h } as f64;
             let max_w = 640.0;
             let max_h = 360.0;
+            let scale = (max_w / sw).min(max_h / sh).min(1.0);
+            let mut w = (sw * scale).round() as u32;
+            let mut h = (sh * scale).round() as u32;
+            w = (w & !1).max(64);
+            h = (h & !1).max(36);
+            (w, h)
+        }
+    }
+}
+
+/// Compute lighter even proxy dimensions for smooth real-time playback (<= 480x270 / 270x480).
+pub fn playback_proxy_dimensions(src_w: u32, src_h: u32, framing: PreviewFraming) -> (u32, u32) {
+    match framing {
+        PreviewFraming::ShortsCenterCrop { .. } | PreviewFraming::ShortsBlurredBg => (270, 480),
+        PreviewFraming::Original => {
+            let sw = if src_w == 0 { 1280 } else { src_w } as f64;
+            let sh = if src_h == 0 { 720 } else { src_h } as f64;
+            let max_w = 480.0;
+            let max_h = 270.0;
             let scale = (max_w / sw).min(max_h / sh).min(1.0);
             let mut w = (sw * scale).round() as u32;
             let mut h = (sh * scale).round() as u32;
@@ -102,8 +125,51 @@ pub fn build_video_preview_args(
     src_h: u32,
     single_frame: bool,
 ) -> Vec<String> {
+    build_video_preview_args_ext(
+        source,
+        start_secs,
+        tw,
+        th,
+        fps,
+        framing,
+        src_w,
+        src_h,
+        single_frame,
+        false,
+    )
+}
+
+/// Extended preview args builder supporting optional hardware decode (`-hwaccel auto`)
+/// and low-latency streaming flags.
+#[allow(clippy::too_many_arguments)]
+pub fn build_video_preview_args_ext(
+    source: &Path,
+    start_secs: f64,
+    tw: u32,
+    th: u32,
+    fps: u32,
+    framing: PreviewFraming,
+    src_w: u32,
+    src_h: u32,
+    single_frame: bool,
+    use_hwaccel: bool,
+) -> Vec<String> {
     let vf = build_video_vf(src_w, src_h, tw, th, framing);
-    let mut args = vec![
+    let mut args = Vec::with_capacity(28);
+    if !single_frame {
+        args.extend([
+            "-fflags".to_string(),
+            "nobuffer".to_string(),
+            "-flags".to_string(),
+            "low_delay".to_string(),
+            "-threads".to_string(),
+            "2".to_string(),
+        ]);
+    }
+    if use_hwaccel {
+        args.extend(["-hwaccel".to_string(), "auto".to_string()]);
+    }
+    args.extend([
         "-ss".to_string(),
         format!("{:.3}", start_secs.max(0.0)),
         "-i".to_string(),
@@ -113,7 +179,7 @@ pub fn build_video_preview_args(
         "-dn".to_string(),
         "-vf".to_string(),
         vf,
-    ];
+    ]);
     if single_frame {
         args.push("-frames:v".to_string());
         args.push("1".to_string());
@@ -135,18 +201,89 @@ pub fn build_video_preview_args(
 
 /// Build ffplay CLI args for synced audio playback with volume control.
 pub fn build_audio_preview_args(source: &Path, start_secs: f64, volume: u8) -> Vec<String> {
-    let vol = volume.min(100);
     vec![
         "-nodisp".to_string(),
+        "-vn".to_string(),
         "-autoexit".to_string(),
         "-loglevel".to_string(),
-        "error".to_string(),
+        "quiet".to_string(),
+        "-volume".to_string(),
+        volume.min(100).to_string(),
         "-ss".to_string(),
         format!("{:.3}", start_secs.max(0.0)),
-        "-volume".to_string(),
-        vol.to_string(),
         source.to_string_lossy().to_string(),
     ]
+}
+
+/// Render a fast ~1.3s MP4 transition preview showing the exact FFmpeg xfade effect
+/// between two clips (or two crisp studio color cards if fewer than 2 clips are available).
+pub fn render_transition_preview(
+    ffmpeg: &Path,
+    transition: TransitionPreset,
+    transition_dur: f32,
+    clip_a: Option<&Path>,
+    clip_b: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let out_path = std::env::temp_dir().join(format!(
+        "clipfarm_tx_preview_{}.mp4",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&out_path);
+    let d = (transition_dur as f64).clamp(0.15, 1.0);
+    let seg_dur = (d + 0.55).max(0.85);
+    let offset = (seg_dur - d).max(0.2);
+
+    let mut cmd = cmd_no_window(ffmpeg);
+    cmd.args(["-y", "-loglevel", "error"]);
+
+    let fc = if let (Some(a), Some(b)) = (clip_a, clip_b) {
+        cmd.args(["-t", &format!("{seg_dur:.3}"), "-i"]).arg(a);
+        cmd.args(["-t", &format!("{seg_dur:.3}"), "-i"]).arg(b);
+        let prep = format!(
+            "[0:v]scale=480:270:force_original_aspect_ratio=decrease,pad=480:270:(ow-iw)/2:(oh-ih)/2:black,fps=24,format=yuv420p,setpts=PTS-STARTPTS[v0];             [1:v]scale=480:270:force_original_aspect_ratio=decrease,pad=480:270:(ow-iw)/2:(oh-ih)/2:black,fps=24,format=yuv420p,setpts=PTS-STARTPTS[v1];"
+        );
+        if let Some(xf) = transition.xfade_name() {
+            format!("{prep}[v0][v1]xfade=transition={xf}:duration={d:.3}:offset={offset:.3}[vout]")
+        } else {
+            format!("{prep}[v0][v1]concat=n=2:v=1:a=0[vout]")
+        }
+    } else {
+        // Synthetic two-card studio preview when < 2 clips are selected
+        let prep = format!(
+            "color=c=#1E3A5F:s=480x270:r=24:d={seg_dur:.3},format=yuv420p[v0];             color=c=#CC5500:s=480x270:r=24:d={seg_dur:.3},format=yuv420p[v1];"
+        );
+        if let Some(xf) = transition.xfade_name() {
+            format!("{prep}[v0][v1]xfade=transition={xf}:duration={d:.3}:offset={offset:.3}[vout]")
+        } else {
+            format!("{prep}[v0][v1]concat=n=2:v=1:a=0[vout]")
+        }
+    };
+
+    cmd.args([
+        "-filter_complex",
+        &fc,
+        "-map",
+        "[vout]",
+        "-an",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "28",
+        "-pix_fmt",
+        "yuv420p",
+    ])
+    .arg(&out_path);
+
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Failed to run transition preview: {e}"))?;
+    if !out.status.success() || !out_path.is_file() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("Transition preview failed: {}", err.trim()));
+    }
+    Ok(out_path)
 }
 
 struct SharedFrame {
@@ -164,33 +301,41 @@ struct ActivePlayback {
 }
 
 impl ActivePlayback {
-    fn kill_all(&self) {
+    /// Non-blocking stop: signals the worker thread and reaps child processes off the UI thread
+    /// so scrubbing and pausing never hitch the egui frame loop.
+    fn kill_all_async(self) {
         self.stop_flag.store(true, Ordering::Relaxed);
-        if let Ok(mut g) = self.video_child.lock() {
-            if let Some(mut c) = g.take() {
-                let _ = c.kill();
-                let _ = c.wait();
+        let vc = self.video_child;
+        let ac = self.audio_child;
+        std::thread::spawn(move || {
+            if let Ok(mut g) = vc.lock() {
+                if let Some(mut c) = g.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
             }
-        }
-        if let Ok(mut g) = self.audio_child.lock() {
-            if let Some(mut c) = g.take() {
-                let _ = c.kill();
-                let _ = c.wait();
+            if let Ok(mut g) = ac.lock() {
+                if let Some(mut c) = g.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
             }
-        }
+        });
     }
 
-    fn kill_audio_only(&self) {
-        if let Ok(mut g) = self.audio_child.lock() {
-            if let Some(mut c) = g.take() {
-                let _ = c.kill();
-                let _ = c.wait();
+    fn kill_audio_only_async(&self) {
+        let ac = Arc::clone(&self.audio_child);
+        std::thread::spawn(move || {
+            if let Ok(mut g) = ac.lock() {
+                if let Some(mut c) = g.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
             }
-        }
+        });
     }
 }
 
-#[derive(Debug, Default)]
 pub struct PreviewUiResponse {
     pub position: f64,
     pub use_frame_clicked: bool,
@@ -198,23 +343,21 @@ pub struct PreviewUiResponse {
 }
 
 pub struct VideoPreviewPlayer {
-    tex_name: String,
+    tex_id: &'static str,
     source: Option<PathBuf>,
     duration: f64,
     src_w: u32,
     src_h: u32,
     has_audio: bool,
     framing: PreviewFraming,
-
-    playing: bool,
     position: f64,
+    playing: bool,
     audio_enabled: bool,
     last_audio_vol: u8,
     last_audio_muted: bool,
-
-    texture: Option<TextureHandle>,
-    last_uploaded_gen: u64,
     generation: u64,
+    last_uploaded_gen: u64,
+    texture: Option<TextureHandle>,
     shared: Arc<Mutex<SharedFrame>>,
     active: Option<ActivePlayback>,
     scrubbing: bool,
@@ -223,23 +366,23 @@ pub struct VideoPreviewPlayer {
 }
 
 impl VideoPreviewPlayer {
-    pub fn new(tex_name: &str) -> Self {
+    pub fn new(tex_id: &'static str) -> Self {
         Self {
-            tex_name: tex_name.to_string(),
+            tex_id,
             source: None,
             duration: 0.0,
             src_w: 1920,
             src_h: 1080,
             has_audio: true,
             framing: PreviewFraming::Original,
-            playing: false,
             position: 0.0,
+            playing: false,
             audio_enabled: true,
             last_audio_vol: 45,
             last_audio_muted: false,
-            texture: None,
-            last_uploaded_gen: 0,
             generation: 0,
+            last_uploaded_gen: 0,
+            texture: None,
             shared: Arc::new(Mutex::new(SharedFrame {
                 image: None,
                 timestamp: 0.0,
@@ -273,7 +416,7 @@ impl VideoPreviewPlayer {
     pub fn stop(&mut self) {
         self.playing = false;
         if let Some(a) = self.active.take() {
-            a.kill_all();
+            a.kill_all_async();
         }
     }
 
@@ -375,7 +518,7 @@ impl VideoPreviewPlayer {
             return;
         };
         if let Some(a) = self.active.take() {
-            a.kill_all();
+            a.kill_all_async();
         }
         self.generation = self.generation.wrapping_add(1);
         let gen = self.generation;
@@ -391,7 +534,6 @@ impl VideoPreviewPlayer {
             self.src_h,
             true,
         );
-        // ffmpeg already owned
         let shared = Arc::clone(&self.shared);
         let ts = self.position;
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -431,17 +573,16 @@ impl VideoPreviewPlayer {
             if stdout.read_exact(&mut buf).is_ok() && !stop_flag.load(Ordering::Relaxed) {
                 let img = ColorImage::from_rgb([tw as usize, th as usize], &buf);
                 if let Ok(mut s) = shared.lock() {
-                    if gen >= s.generation {
-                        s.image = Some(img);
-                        s.timestamp = ts;
-                        s.generation = gen;
-                        s.eof = false;
-                        s.error = None;
-                    }
+                    s.image = Some(img);
+                    s.timestamp = ts;
+                    s.generation = gen;
+                    s.eof = false;
+                    s.error = None;
                 }
             }
             if let Ok(mut g) = video_child.lock() {
                 if let Some(mut c) = g.take() {
+                    let _ = c.kill();
                     let _ = c.wait();
                 }
             }
@@ -450,15 +591,12 @@ impl VideoPreviewPlayer {
 
     fn spawn_audio(
         ffplay: &Path,
-        source: &Path,
+        src: &Path,
         start_secs: f64,
         volume: u8,
-        audio_child: &Arc<Mutex<Option<Child>>>,
+        audio_slot: &Arc<Mutex<Option<Child>>>,
     ) {
-        if volume == 0 {
-            return;
-        }
-        let args = build_audio_preview_args(source, start_secs, volume);
+        let args = build_audio_preview_args(src, start_secs, volume);
         if let Ok(c) = cmd_no_window(ffplay)
             .args(&args)
             .stdin(Stdio::null())
@@ -466,7 +604,7 @@ impl VideoPreviewPlayer {
             .stderr(Stdio::null())
             .spawn()
         {
-            if let Ok(mut g) = audio_child.lock() {
+            if let Ok(mut g) = audio_slot.lock() {
                 *g = Some(c);
             }
         }
@@ -491,19 +629,12 @@ impl VideoPreviewPlayer {
         self.generation = self.generation.wrapping_add(1);
         let gen = self.generation;
 
-        let (tw, th) = preview_dimensions(self.src_w, self.src_h, self.framing);
+        // Use lighter proxy dimensions during active playback so 4K/60fps clips play smoothly
+        let (tw, th) = playback_proxy_dimensions(self.src_w, self.src_h, self.framing);
         let start_secs = self.position;
-        let args = build_video_preview_args(
-            &src,
-            start_secs,
-            tw,
-            th,
-            PREVIEW_FPS,
-            self.framing,
-            self.src_w,
-            self.src_h,
-            false,
-        );
+        let framing = self.framing;
+        let src_w = self.src_w;
+        let src_h = self.src_h;
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let video_child = Arc::new(Mutex::new(None));
@@ -525,74 +656,108 @@ impl VideoPreviewPlayer {
         let frame_dur = Duration::from_secs_f64(1.0 / PREVIEW_FPS as f64);
 
         std::thread::spawn(move || {
-            let child = cmd_no_window(&ffmpeg)
-                .args(&args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn();
-            let mut child = match child {
-                Ok(c) => c,
-                Err(e) => {
-                    if let Ok(mut s) = shared.lock() {
-                        s.error = Some(format!("Preview error: {e}"));
-                        s.eof = true;
+            // Try hardware-accelerated decode first; if it yields 0 frames (unsupported driver/codec),
+            // automatically fall back to software decode transparently.
+            let mut decoded_any = false;
+            for use_hw in [true, false] {
+                if stop_flag.load(Ordering::Relaxed) || decoded_any {
+                    break;
+                }
+                let args = build_video_preview_args_ext(
+                    &src,
+                    start_secs,
+                    tw,
+                    th,
+                    PREVIEW_FPS,
+                    framing,
+                    src_w,
+                    src_h,
+                    false,
+                    use_hw,
+                );
+                let child = cmd_no_window(&ffmpeg)
+                    .args(&args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn();
+                let mut child = match child {
+                    Ok(c) => c,
+                    Err(e) => {
+                        if !use_hw {
+                            if let Ok(mut s) = shared.lock() {
+                                s.error = Some(format!("Preview error: {e}"));
+                                s.eof = true;
+                            }
+                        }
+                        continue;
                     }
-                    return;
+                };
+                let mut stdout = match child.stdout.take() {
+                    Some(s) => s,
+                    None => continue,
+                };
+                if let Ok(mut g) = video_child.lock() {
+                    *g = Some(child);
                 }
-            };
-            let mut stdout = match child.stdout.take() {
-                Some(s) => s,
-                None => return,
-            };
-            if let Ok(mut g) = video_child.lock() {
-                *g = Some(child);
-            }
 
-            let frame_bytes = (tw as usize) * (th as usize) * 3;
-            let mut buf = vec![0u8; frame_bytes];
-            let started = Instant::now();
-            let mut frame_idx: u64 = 0;
+                let frame_bytes = (tw as usize) * (th as usize) * 3;
+                let mut buf = vec![0u8; frame_bytes];
+                let started = Instant::now();
+                let mut frame_idx: u64 = 0;
 
-            while !stop_flag.load(Ordering::Relaxed) {
-                if stdout.read_exact(&mut buf).is_err() {
-                    break;
+                while !stop_flag.load(Ordering::Relaxed) {
+                    if stdout.read_exact(&mut buf).is_err() {
+                        break;
+                    }
+                    decoded_any = true;
+                    if stop_flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+
+                    let actual_elapsed = started.elapsed();
+                    let target_elapsed = frame_dur.mul_f64(frame_idx as f64);
+
+                    // Drop late frames: if decode/pipe fell more than 1.5 frame intervals behind
+                    // wall clock (audio), skip RGB->ColorImage conversion and texture upload so
+                    // playback stays locked to real time instead of lagging behind audio.
+                    let behind = actual_elapsed.saturating_sub(target_elapsed);
+                    let late = frame_idx > 0 && behind > frame_dur.mul_f64(1.5);
+
+                    if !late {
+                        if target_elapsed > actual_elapsed {
+                            let sleep_d = target_elapsed - actual_elapsed;
+                            if sleep_d > Duration::from_millis(2) {
+                                std::thread::sleep(sleep_d);
+                            }
+                        }
+                        if stop_flag.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let ts = start_secs + (frame_idx as f64 / PREVIEW_FPS as f64);
+                        let img = ColorImage::from_rgb([tw as usize, th as usize], &buf);
+                        if let Ok(mut s) = shared.lock() {
+                            s.image = Some(img);
+                            s.timestamp = ts;
+                            s.generation = gen.wrapping_add(frame_idx + 1);
+                            s.eof = false;
+                            s.error = None;
+                        }
+                    }
+                    frame_idx += 1;
                 }
-                if stop_flag.load(Ordering::Relaxed) {
-                    break;
-                }
-                let target_elapsed = frame_dur.mul_f64(frame_idx as f64);
-                let actual_elapsed = started.elapsed();
-                if target_elapsed > actual_elapsed {
-                    let sleep_d = target_elapsed - actual_elapsed;
-                    if sleep_d > Duration::from_millis(2) {
-                        std::thread::sleep(sleep_d);
+
+                if let Ok(mut g) = video_child.lock() {
+                    if let Some(mut c) = g.take() {
+                        let _ = c.kill();
+                        let _ = c.wait();
                     }
                 }
-                if stop_flag.load(Ordering::Relaxed) {
-                    break;
-                }
-                let ts = start_secs + (frame_idx as f64 / PREVIEW_FPS as f64);
-                let img = ColorImage::from_rgb([tw as usize, th as usize], &buf);
-                if let Ok(mut s) = shared.lock() {
-                    s.image = Some(img);
-                    s.timestamp = ts;
-                    s.generation = gen.wrapping_add(frame_idx + 1);
-                    s.eof = false;
-                    s.error = None;
-                }
-                frame_idx += 1;
             }
 
             if !stop_flag.load(Ordering::Relaxed) {
                 if let Ok(mut s) = shared.lock() {
                     s.eof = true;
-                }
-            }
-            if let Ok(mut g) = video_child.lock() {
-                if let Some(mut c) = g.take() {
-                    let _ = c.kill();
-                    let _ = c.wait();
                 }
             }
             if let Ok(mut g) = audio_child.lock() {
@@ -626,9 +791,11 @@ impl VideoPreviewPlayer {
             self.last_audio_vol = volume;
             self.last_audio_muted = muted;
             if let Some(ref active) = self.active {
-                active.kill_audio_only();
+                active.kill_audio_only_async();
                 if self.audio_enabled && !muted && volume > 0 && self.has_audio {
-                    if let (Some(ffplay), Some(src)) = (tools.ffplay.as_deref(), self.source.as_deref()) {
+                    if let (Some(ffplay), Some(src)) =
+                        (tools.ffplay.as_deref(), self.source.as_deref())
+                    {
                         Self::spawn_audio(ffplay, src, self.position, volume, &active.audio_child);
                     }
                 }
@@ -647,19 +814,19 @@ impl VideoPreviewPlayer {
                         Some(t) => t.set(img, TextureOptions::LINEAR),
                         None => {
                             self.texture = Some(ctx.load_texture(
-                                &self.tex_name,
+                                self.tex_id,
                                 img,
                                 TextureOptions::LINEAR,
                             ));
                         }
                     }
                     self.last_uploaded_gen = s.generation;
-                    if self.playing && !self.scrubbing {
-                        self.position = s.timestamp.min(self.duration);
+                    if !self.scrubbing {
+                        self.position = s.timestamp.clamp(0.0, self.duration.max(0.1));
                     }
                 }
             }
-            if self.playing && s.eof {
+            if s.eof && self.playing {
                 hit_eof = true;
                 s.eof = false;
             }
@@ -667,15 +834,14 @@ impl VideoPreviewPlayer {
         if hit_eof {
             self.playing = false;
             if let Some(a) = self.active.take() {
-                a.kill_all();
+                a.kill_all_async();
             }
         }
-
         if self.playing {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
 
-        // Video display frame
+        // Video frame canvas
         let (rect, response) = ui.allocate_exact_size(display_size, egui::Sense::click());
         ui.painter().rect_filled(rect, CornerRadius::same(8), BG_OBSIDIAN);
         if let Some(ref tex) = self.texture {
@@ -710,7 +876,6 @@ impl VideoPreviewPlayer {
             egui::StrokeKind::Inside,
         );
 
-        // Clicking the video toggles play/pause
         let has_src = self.source.is_some();
         if response.clicked() && has_src {
             if self.playing {
@@ -757,13 +922,13 @@ impl VideoPreviewPlayer {
             };
             if ui
                 .add_enabled(has_src && self.has_audio, egui::Button::new(audio_label))
-                .on_hover_text("Toggle preview audio (uses Music Library volume slider)")
+                .on_hover_text("Toggle preview audio (uses preview volume slider)")
                 .clicked()
             {
                 self.audio_enabled = !self.audio_enabled;
                 if self.playing {
                     if let Some(ref active) = self.active {
-                        active.kill_audio_only();
+                        active.kill_audio_only_async();
                         if self.audio_enabled && !muted && volume > 0 {
                             if let (Some(ffplay), Some(src)) =
                                 (tools.ffplay.as_deref(), self.source.as_deref())

@@ -1,23 +1,23 @@
-//! Shared studio dark theme palette and reusable UI helpers for ClipFarm.
+//! Shared studio dark theme palette, visible scrollbars, and reusable UI helpers for ClipFarm.
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 
-// Surface palette (dark obsidian / pro-NLE aesthetic)
-pub const BG_OBSIDIAN: Color32 = Color32::from_rgb(14, 17, 23);     // #0E1117
-pub const BG_ELEVATED: Color32 = Color32::from_rgb(18, 22, 31);     // #12161F
-pub const CARD_BG: Color32 = Color32::from_rgb(23, 28, 38);         // #171C26
-pub const CARD_BG_ALT: Color32 = Color32::from_rgb(28, 34, 48);     // #1C2230
-pub const INPUT_BG: Color32 = Color32::from_rgb(16, 20, 28);        // #10141C
-pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(42, 50, 68);   // #2A3244
-pub const BORDER_STRONG: Color32 = Color32::from_rgb(62, 74, 98);   // #3E4A62
+// Surface palette (modern dark studio / pro-NLE aesthetic)
+pub const BG_OBSIDIAN: Color32 = Color32::from_rgb(13, 16, 23);     // #0D1017
+pub const BG_ELEVATED: Color32 = Color32::from_rgb(18, 22, 32);     // #121620
+pub const CARD_BG: Color32 = Color32::from_rgb(23, 28, 40);         // #171C28
+pub const CARD_BG_ALT: Color32 = Color32::from_rgb(30, 37, 52);     // #1E2534
+pub const INPUT_BG: Color32 = Color32::from_rgb(15, 19, 28);        // #0F131C
+pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(44, 53, 72);   // #2C3548
+pub const BORDER_STRONG: Color32 = Color32::from_rgb(68, 82, 110);  // #44526E
 
 // Brand accent (Solar Orange)
-pub const ACCENT: Color32 = Color32::from_rgb(255, 122, 26);        // #FF7A1A
-pub const ACCENT_HOVER: Color32 = Color32::from_rgb(255, 148, 66);  // #FF9442
+pub const ACCENT: Color32 = Color32::from_rgb(255, 126, 32);        // #FF7E20
+pub const ACCENT_HOVER: Color32 = Color32::from_rgb(255, 152, 74);  // #FF984A
 pub const ACCENT_DIM: Color32 = Color32::from_rgb(68, 38, 18);
 
 // Typography
-pub const TEXT_MAIN: Color32 = Color32::from_rgb(230, 236, 245);    // #E6ECF5
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(139, 149, 167);   // #8B95A7
+pub const TEXT_MAIN: Color32 = Color32::from_rgb(234, 240, 248);    // #EAF0F8
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(144, 156, 176);   // #909CB0
 
 // Semantic status colors
 pub const COLOR_OK: Color32 = Color32::from_rgb(52, 211, 153);      // Emerald
@@ -26,7 +26,13 @@ pub const COLOR_WARN: Color32 = Color32::from_rgb(245, 158, 11);    // Amber/Gol
 pub const COLOR_ERR: Color32 = Color32::from_rgb(248, 113, 113);    // Crimson
 pub const COLOR_AI: Color32 = Color32::from_rgb(192, 132, 252);     // Studio Purple
 
-/// Apply the studio dark theme to an egui Context.
+// Consistent spacing scale
+pub const SPACE_XS: f32 = 4.0;
+pub const SPACE_SM: f32 = 8.0;
+pub const SPACE_MD: f32 = 12.0;
+pub const SPACE_LG: f32 = 16.0;
+
+/// Apply the modern studio dark theme + always-visible solid scrollbars to an egui Context.
 pub fn apply_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.dark_mode = true;
@@ -44,146 +50,229 @@ pub fn apply_theme(ctx: &egui::Context) {
     visuals.selection.bg_fill = ACCENT;
     visuals.selection.stroke = Stroke::new(1.0, Color32::BLACK);
 
-    // Non-interactive surfaces (frames, separators)
+    // Non-interactive surfaces (frames, separators, scrollbar track)
     visuals.widgets.noninteractive.bg_fill = CARD_BG;
     visuals.widgets.noninteractive.weak_bg_fill = BG_ELEVATED;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_MAIN);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(6);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(7);
 
-    // Inactive interactive widgets (buttons, checkboxes, combo boxes)
+    // Inactive interactive widgets (buttons, checkboxes, combo boxes, scrollbar thumb)
     visuals.widgets.inactive.bg_fill = CARD_BG_ALT;
     visuals.widgets.inactive.weak_bg_fill = CARD_BG_ALT;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_MAIN);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
+    // Bright enough so scrollbar handles (which use inactive.bg_fill / fg_stroke) are clearly visible
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.2, Color32::from_rgb(130, 146, 174));
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(7);
 
     // Hovered widgets
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(38, 46, 64);
-    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(38, 46, 64);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT_HOVER);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(42, 52, 74);
+    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(42, 52, 74);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.2, ACCENT_HOVER);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.5, Color32::WHITE);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(7);
 
     // Active / pressed widgets
     visuals.widgets.active.bg_fill = ACCENT;
     visuals.widgets.active.weak_bg_fill = ACCENT;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT_HOVER);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.2, ACCENT_HOVER);
     // NOTE: egui uses widgets.active.fg_stroke.color for RichText::strong() across dark surfaces.
     visuals.widgets.active.fg_stroke = Stroke::new(1.5, Color32::from_rgb(245, 248, 252));
-    visuals.widgets.active.corner_radius = CornerRadius::same(6);
+    visuals.widgets.active.corner_radius = CornerRadius::same(7);
 
     // Open menus / combo boxes
-    visuals.widgets.open.bg_fill = Color32::from_rgb(36, 44, 62);
-    visuals.widgets.open.weak_bg_fill = Color32::from_rgb(36, 44, 62);
+    visuals.widgets.open.bg_fill = CARD_BG_ALT;
+    visuals.widgets.open.weak_bg_fill = CARD_BG_ALT;
     visuals.widgets.open.bg_stroke = Stroke::new(1.0, ACCENT);
-    visuals.widgets.open.fg_stroke = Stroke::new(1.0, Color32::WHITE);
-    visuals.widgets.open.corner_radius = CornerRadius::same(6);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.2, TEXT_MAIN);
+    visuals.widgets.open.corner_radius = CornerRadius::same(7);
 
-    ctx.set_visuals(visuals);
+    visuals.striped = true;
+    visuals.slider_trailing_fill = true;
 
     let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-    style.spacing.button_padding = Vec2::new(10.0, 5.0);
+    style.visuals = visuals;
+    style.spacing.item_spacing = Vec2::new(8.0, 7.0);
+    style.spacing.button_padding = Vec2::new(11.0, 5.5);
+    style.spacing.interact_size.y = 28.0;
     style.spacing.window_margin = Margin::same(12);
-    style.spacing.slider_width = 160.0;
+    style.spacing.indent = 16.0;
+
+    // Always-visible, solid, high-contrast studio scrollbars (never hidden floating hairlines)
+    let mut scroll = egui::style::ScrollStyle::solid();
+    scroll.floating = false;
+    scroll.bar_width = 10.0;
+    scroll.handle_min_length = 34.0;
+    scroll.bar_inner_margin = 4.0;
+    scroll.bar_outer_margin = 2.0;
+    scroll.floating_width = 10.0;
+    scroll.floating_allocated_width = 10.0;
+    scroll.foreground_color = true;
+    scroll.dormant_background_opacity = 0.65;
+    scroll.active_background_opacity = 0.85;
+    scroll.interact_background_opacity = 0.95;
+    scroll.dormant_handle_opacity = 0.80;
+    scroll.active_handle_opacity = 0.95;
+    scroll.interact_handle_opacity = 1.0;
+    style.spacing.scroll = scroll;
+
     ctx.set_style(style);
 }
 
-/// Elevated rounded card container for logical sections.
+/// Draw a subtle bottom fade gradient and a compact "More below" cue when a vertical
+/// `ScrollArea` has additional content below the visible viewport.
+pub fn draw_scroll_overflow_cue<R>(
+    ui: &egui::Ui,
+    out: &egui::scroll_area::ScrollAreaOutput<R>,
+) {
+    let overflow_below =
+        out.content_size.y > out.inner_rect.height() + 8.0
+            && (out.state.offset.y + out.inner_rect.height()) < (out.content_size.y - 8.0);
+    if !overflow_below {
+        return;
+    }
+    let rect = out.inner_rect;
+    let fade_h = 22.0f32.min(rect.height() * 0.25);
+    let painter = ui.painter();
+    let bands = 5;
+    for i in 0..bands {
+        let t0 = i as f32 / bands as f32;
+        let t1 = (i + 1) as f32 / bands as f32;
+        let alpha = ((t1 * t1) * 165.0) as u8;
+        let y0 = rect.max.y - fade_h + fade_h * t0;
+        let y1 = rect.max.y - fade_h + fade_h * t1;
+        let band = egui::Rect::from_min_max(egui::pos2(rect.min.x, y0), egui::pos2(rect.max.x, y1));
+        painter.rect_filled(
+            band,
+            CornerRadius::ZERO,
+            Color32::from_rgba_unmultiplied(13, 16, 23, alpha),
+        );
+    }
+
+    // Small centered pill cue
+    let pill_w = 104.0;
+    let pill_h = 16.0;
+    let pill_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.center().x, rect.max.y - 10.0),
+        Vec2::new(pill_w, pill_h),
+    );
+    painter.rect_filled(
+        pill_rect,
+        CornerRadius::same(8),
+        Color32::from_rgba_unmultiplied(28, 36, 52, 225),
+    );
+    painter.rect_stroke(
+        pill_rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0, BORDER_STRONG),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        pill_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "v  Scroll for more",
+        egui::FontId::proportional(10.0),
+        TEXT_MUTED,
+    );
+}
+
+/// Standard rounded dark card container with crisp border and studio padding.
 pub fn card_frame() -> egui::Frame {
-    egui::Frame::new()
+    egui::Frame::NONE
         .fill(CARD_BG)
         .stroke(Stroke::new(1.0, BORDER_SUBTLE))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::same(12))
 }
 
-/// Subtle list-row / sub-card container.
-pub fn row_frame(alt: bool) -> egui::Frame {
-    egui::Frame::new()
-        .fill(if alt { CARD_BG_ALT } else { CARD_BG })
-        .stroke(Stroke::new(1.0, Color32::from_rgb(33, 40, 56)))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(8, 5))
-}
-
-/// Highlighted banner container (e.g., AI summary or status callout).
-pub fn banner_frame(accent: Color32) -> egui::Frame {
-    let fill = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 24);
-    let border = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 110);
-    egui::Frame::new()
-        .fill(fill)
-        .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(10, 6))
-}
-
-/// Compact rounded badge/pill with tinted background and crisp border.
-pub fn pill(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
-    let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 28);
-    let border = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 110);
-    egui::Frame::new()
-        .fill(fill)
-        .stroke(Stroke::new(1.0, border))
+/// Slightly elevated card for nested highlights or active sections.
+pub fn elevated_card_frame() -> egui::Frame {
+    egui::Frame::NONE
+        .fill(CARD_BG_ALT)
+        .stroke(Stroke::new(1.0, BORDER_STRONG))
         .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(7, 2))
+        .inner_margin(Margin::same(12))
+}
+
+/// Prominent callout frame tinted with a semantic border accent.
+pub fn banner_frame(tint_border: Color32) -> egui::Frame {
+    egui::Frame::NONE
+        .fill(Color32::from_rgb(24, 30, 44))
+        .stroke(Stroke::new(1.2, tint_border))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::symmetric(12, 8))
+}
+
+/// Clean section header inside a card (consistent typography hierarchy).
+pub fn section_heading(ui: &mut egui::Ui, title: &str) {
+    ui.label(RichText::new(title).size(14.5).strong().color(TEXT_MAIN));
+}
+
+/// Subtle uppercase-style group label.
+pub fn group_caption(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).size(11.0).strong().color(TEXT_MUTED));
+}
+
+/// Colored status pill badge (e.g. Ollama Online / Offline, Ready, Connected).
+pub fn status_pill(ui: &mut egui::Ui, label: &str, color: Color32) -> egui::Response {
+    let bg = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 34);
+    egui::Frame::NONE
+        .fill(bg)
+        .stroke(Stroke::new(1.0, color))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(9, 3))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(11.0).strong().color(color));
+            ui.label(RichText::new(label).size(11.5).strong().color(color))
         })
         .response
 }
 
-/// Numbered step header (e.g., "[1] Pick Clips" with optional muted subtitle).
-pub fn step_header(ui: &mut egui::Ui, step: u8, title: &str, subtitle: &str) {
-    ui.horizontal_wrapped(|ui| {
-        egui::Frame::new()
-            .fill(ACCENT)
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(7, 1))
-            .show(ui, |ui| {
-                ui.label(
-                    RichText::new(format!("{step}"))
-                        .size(11.0)
-                        .strong()
-                        .color(Color32::BLACK),
-                );
-            });
-        ui.label(RichText::new(title).size(14.0).strong().color(TEXT_MAIN));
-        if !subtitle.is_empty() {
-            ui.label(RichText::new(subtitle).size(11.5).color(TEXT_MUTED));
-        }
-    });
-}
-
-/// Bold primary CTA button in signature Solar Orange.
-pub fn primary_cta<'a>(label: &'a str, min_width: f32) -> egui::Button<'a> {
+/// Primary Solar-Orange call-to-action button.
+pub fn primary_button<'a>(label: &'a str, min_width: f32) -> egui::Button<'a> {
     egui::Button::new(
         RichText::new(label)
-            .size(14.0)
+            .size(14.5)
             .strong()
             .color(Color32::BLACK),
     )
     .fill(ACCENT)
     .stroke(Stroke::new(1.0, ACCENT_HOVER))
     .corner_radius(CornerRadius::same(8))
-    .min_size(Vec2::new(min_width, 38.0))
+    .min_size(Vec2::new(min_width, 36.0))
 }
 
-/// Modern top-nav tab button.
+/// Secondary studio button with crisp border.
+pub fn secondary_button<'a>(label: &'a str) -> egui::Button<'a> {
+    egui::Button::new(RichText::new(label).size(12.5).color(TEXT_MAIN))
+        .fill(CARD_BG_ALT)
+        .stroke(Stroke::new(1.0, BORDER_STRONG))
+        .corner_radius(CornerRadius::same(7))
+        .min_size(Vec2::new(0.0, 28.0))
+}
+
+/// Destructive / Cancel button tinted crimson.
+pub fn danger_button<'a>(label: &'a str) -> egui::Button<'a> {
+    egui::Button::new(RichText::new(label).size(12.5).strong().color(Color32::WHITE))
+        .fill(Color32::from_rgb(185, 45, 55))
+        .stroke(Stroke::new(1.0, COLOR_ERR))
+        .corner_radius(CornerRadius::same(7))
+        .min_size(Vec2::new(0.0, 28.0))
+}
+
+/// Modern top-nav tab button with clear active pill and subtle hover state.
 pub fn nav_tab(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response {
     let btn = if selected {
         egui::Button::new(RichText::new(label).size(13.0).strong().color(Color32::BLACK))
             .fill(ACCENT)
             .stroke(Stroke::new(1.0, ACCENT_HOVER))
-            .corner_radius(CornerRadius::same(7))
-            .min_size(Vec2::new(0.0, 30.0))
+            .corner_radius(CornerRadius::same(8))
+            .min_size(Vec2::new(0.0, 32.0))
     } else {
         egui::Button::new(RichText::new(label).size(13.0).color(TEXT_MAIN))
-            .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::new(1.0, Color32::TRANSPARENT))
-            .corner_radius(CornerRadius::same(7))
-            .min_size(Vec2::new(0.0, 30.0))
+            .fill(Color32::from_rgb(22, 27, 38))
+            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(8))
+            .min_size(Vec2::new(0.0, 32.0))
     };
     ui.add(btn)
 }
@@ -213,63 +302,67 @@ pub fn studio_progress_bar(
     stage_label: &str,
     detail_right: &str,
 ) {
-    let track_bg = Color32::from_rgb(27, 34, 48);      // #1B2230
-    let track_border = Color32::from_rgb(44, 54, 74);  // #2C364A
+    let track_bg = Color32::from_rgb(25, 32, 46);      // #19202E
+    let track_border = Color32::from_rgb(48, 60, 84);  // #303C54
     let fill_hi = Color32::from_rgb(255, 155, 66);     // #FF9B42
     let fill_gloss = Color32::from_rgba_unmultiplied(255, 224, 185, 72);
 
     ui.vertical(|ui| {
-        if !stage_label.is_empty() || !detail_right.is_empty() {
-            ui.horizontal(|ui| {
-                if !stage_label.is_empty() {
-                    ui.label(RichText::new(stage_label).size(12.0).strong().color(TEXT_MAIN));
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.horizontal(|ui| {
+            let pct_text = fraction.map(|f| format!("{:.0}%", (f.clamp(0.0, 1.0)) * 100.0));
+            ui.label(
+                RichText::new(stage_label)
+                    .size(12.0)
+                    .strong()
+                    .color(TEXT_MAIN),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(pct) = pct_text {
+                    ui.label(
+                        RichText::new(pct)
+                            .size(12.0)
+                            .strong()
+                            .monospace()
+                            .color(ACCENT_HOVER),
+                    );
                 }
                 if !detail_right.is_empty() {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(detail_right)
-                                .size(11.5)
-                                .monospace()
-                                .color(if fraction.is_some() { ACCENT_HOVER } else { TEXT_MUTED }),
-                        );
-                    });
+                    ui.label(
+                        RichText::new(detail_right)
+                            .size(11.5)
+                            .monospace()
+                            .color(TEXT_MUTED),
+                    );
                 }
             });
-            ui.add_space(3.0);
-        }
+        });
 
-        let bar_height = 10.0;
-        let desired_w = ui.available_width().max(80.0);
-        let (rect, _resp) =
-            ui.allocate_exact_size(Vec2::new(desired_w, bar_height), egui::Sense::hover());
+        let bar_height = 12.0;
+        let width = ui.available_width().max(80.0);
+        let (rect, _resp) = ui.allocate_exact_size(Vec2::new(width, bar_height), egui::Sense::hover());
         let painter = ui.painter();
-        let radius = CornerRadius::same(5);
+        let radius = CornerRadius::same(6);
 
-        // Track background + subtle border
-        painter.rect(rect, radius, track_bg, Stroke::new(1.0, track_border), egui::StrokeKind::Inside);
+        painter.rect_filled(rect, radius, track_bg);
+        painter.rect_stroke(rect, radius, Stroke::new(1.0, track_border), egui::StrokeKind::Inside);
 
-        let inner = rect.shrink(1.0);
-        let inner_radius = CornerRadius::same(4);
+        let inner = rect.shrink(1.5);
+        let inner_radius = CornerRadius::same(5);
 
         match fraction {
-            Some(raw_frac) => {
-                let target = raw_frac.clamp(0.0, 1.0);
-                let anim_id = ui.make_persistent_id(id_salt);
-                let shown = ui.ctx().animate_value_with_time(anim_id, target, 0.12);
-                if (shown - target).abs() > 0.002 {
-                    ui.ctx().request_repaint();
-                }
-                let fill_w = (inner.width() * shown).max(if shown > 0.005 { 8.0 } else { 0.0 });
-                if fill_w > 0.0 {
-                    let fill_rect = egui::Rect::from_min_size(
-                        inner.min,
-                        Vec2::new(fill_w.min(inner.width()), inner.height()),
-                    );
+            Some(target) => {
+                let target_clamped = target.clamp(0.0, 1.0);
+                let anim_id = ui.id().with(id_salt).with("studio_bar_frac");
+                let smooth = ui.ctx().animate_value_with_time(anim_id, target_clamped, 0.14);
+                let fill_w = (inner.width() * smooth).max(if target_clamped > 0.001 { 8.0 } else { 0.0 });
+                if fill_w > 0.5 {
+                    let fill_rect = egui::Rect::from_min_size(inner.min, Vec2::new(fill_w.min(inner.width()), inner.height()));
                     painter.rect_filled(fill_rect, inner_radius, ACCENT);
-                    // Subtle warm amber right-half highlight + top gloss for studio polish
-                    if fill_rect.width() > 14.0 {
+                    let amber_w = (fill_rect.width() * 0.45).max(4.0);
+                    if fill_rect.width() > 8.0 {
                         let amber_rect = egui::Rect::from_min_max(
-                            egui::pos2(fill_rect.center().x, fill_rect.min.y),
+                            egui::pos2(fill_rect.max.x - amber_w, fill_rect.min.y),
                             fill_rect.max,
                         );
                         painter.rect_filled(amber_rect, inner_radius, fill_hi);
@@ -287,7 +380,6 @@ pub fn studio_progress_bar(
                 let t = ui.input(|i| i.time);
                 ui.ctx().request_repaint();
                 let pill_w = (inner.width() * 0.28).clamp(36.0, 160.0);
-                // Smooth ping-pong or continuous wrap sweep
                 let phase = ((t * 0.85) % 1.0) as f32;
                 let travel = inner.width() + pill_w;
                 let x0 = (inner.min.x - pill_w) + travel * phase;
@@ -308,6 +400,52 @@ pub fn studio_progress_bar(
                     }
                 }
             }
+        }
+    });
+}
+
+/// Compact pill badge (polished studio styling).
+pub fn pill(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
+    status_pill(ui, text, color)
+}
+
+/// Primary Solar-Orange call-to-action button (alias for `primary_button`).
+pub fn primary_cta<'a>(label: &'a str, min_width: f32) -> egui::Button<'a> {
+    primary_button(label, min_width)
+}
+
+/// Subtle rounded row container for list items (clips, tracks, highlights).
+pub fn row_frame(selected: bool) -> egui::Frame {
+    let (fill, stroke) = if selected {
+        (Color32::from_rgb(38, 34, 30), Stroke::new(1.2, ACCENT))
+    } else {
+        (Color32::from_rgb(20, 25, 36), Stroke::new(1.0, BORDER_SUBTLE))
+    };
+    egui::Frame::NONE
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(7))
+        .inner_margin(Margin::symmetric(9, 6))
+}
+
+/// Numbered workflow step header with accent badge pill and subtitle.
+pub fn step_header(ui: &mut egui::Ui, step: u8, title: &str, subtitle: &str) {
+    ui.horizontal_wrapped(|ui| {
+        egui::Frame::NONE
+            .fill(ACCENT)
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(7, 2))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(format!("{step}"))
+                        .size(11.5)
+                        .strong()
+                        .color(Color32::BLACK),
+                );
+            });
+        ui.label(RichText::new(title).size(14.0).strong().color(TEXT_MAIN));
+        if !subtitle.is_empty() {
+            ui.label(RichText::new(subtitle).size(11.5).color(TEXT_MUTED));
         }
     });
 }

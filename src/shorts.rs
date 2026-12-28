@@ -661,7 +661,10 @@ pub struct ShortJob {
     pub pan: f32,
     pub transition: TransitionPreset,
     pub keep_game_audio: bool,
+    pub game_audio_volume: f32,
     pub music_path: Option<PathBuf>,
+    pub music_volume: f32,
+    pub audio_normalize_enabled: bool,
     pub encoder: EncoderKind,
 }
 
@@ -735,33 +738,53 @@ pub fn build_short_filter(job: &ShortJob) -> (String, String, Option<String>, f6
 "));
         ("[cv]".to_string(), None, durs.iter().sum())
     };
-    let final_a: Option<String> = if has_music {
+    let game_a = if let Some(ga) = cur_a {
+        let gvol = job.game_audio_volume.clamp(0.0, 1.5);
+        if (gvol - 1.0).abs() > 0.01 {
+            fc.push_str(&format!("{ga}volume={gvol:.2}[ga_vol];\n"));
+            Some("[ga_vol]".to_string())
+        } else {
+            Some(ga)
+        }
+    } else {
+        None
+    };
+
+    let (mixed_a, is_silent) = if has_music {
         let fade = 1.5f64.min(total * 0.25);
         let fade_st = (total - fade).max(0.0);
-        let vol = if use_game { 0.35 } else { 0.9 };
+        let vol = job.music_volume.clamp(0.0, 1.0);
         fc.push_str(&format!(
-            "[{n}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=0:{total:.3},asetpts=PTS-STARTPTS,volume={vol:.2},afade=t=out:st={fade_st:.3}:d={fade:.3}[mus];
-"
+            "[{n}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=0:{total:.3},asetpts=PTS-STARTPTS,volume={vol:.2},afade=t=out:st={fade_st:.3}:d={fade:.3}[mus];\n"
         ));
-        match cur_a {
+        match game_a {
             Some(ga) => {
                 fc.push_str(&format!(
-                    "{ga}[mus]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout];
-"
+                    "{ga}[mus]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[amix];\n"
                 ));
-                Some("[aout]".to_string())
+                (Some("[amix]".to_string()), false)
             }
-            None => Some("[mus]".to_string()),
+            None => (Some("[mus]".to_string()), false),
         }
-    } else if cur_a.is_some() {
-        cur_a
+    } else if game_a.is_some() {
+        (game_a, false)
     } else {
         // No game audio and no music: one silent track so the Short still has audio.
         fc.push_str(&format!(
-            "anullsrc=r=48000:cl=stereo,atrim=0:{total:.3},asetpts=PTS-STARTPTS[asilent];
-"
+            "anullsrc=r=48000:cl=stereo,atrim=0:{total:.3},asetpts=PTS-STARTPTS[asilent];\n"
         ));
-        Some("[asilent]".to_string())
+        (Some("[asilent]".to_string()), true)
+    };
+
+    let final_a: Option<String> = match mixed_a {
+        Some(ma) if job.audio_normalize_enabled && !is_silent => {
+            fc.push_str(&format!(
+                "{ma}{}[aout];\n",
+                crate::stitch::AUDIO_LEVELING_FILTER
+            ));
+            Some("[aout]".to_string())
+        }
+        other => other,
     };
     fc.push_str(&format!("{cur_v}format=yuv420p[vout];
 "));
@@ -1150,7 +1173,10 @@ mod filter_graph_tests {
                                     pan: 0.0,
                                     transition,
                                     keep_game_audio: keep,
+                                    game_audio_volume: 1.0,
                                     music_path: if music { Some(tmp.clone()) } else { None },
+                                    music_volume: 0.35,
+                                    audio_normalize_enabled: true,
                                     encoder: EncoderKind::Libx264,
                                 };
                                 let (fc, v, a, _) = build_short_filter(&job);
@@ -1165,7 +1191,7 @@ mod filter_graph_tests {
                                     assert!(!fc.contains(":a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[a"), "{ctx}: game audio segment filter\n{fc}");
                                 }
                                 if music && !use_game {
-                                    assert_eq!(a, "[mus]", "{ctx}");
+                                    assert_eq!(a, "[aout]", "{ctx}");
                                 }
                                 if music && use_game {
                                     assert_eq!(a, "[aout]", "{ctx}");

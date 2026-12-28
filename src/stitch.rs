@@ -4,6 +4,8 @@ use chrono::Local;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub struct ClipSegment {
@@ -128,6 +130,34 @@ pub fn find_clip_peak_sec(ffmpeg: &Path, path: &Path, clip_dur: f64, has_audio: 
     best_t.clamp(0.0, clip_dur)
 }
 
+/// Loudness normalization (~-14 LUFS) + true-peak limiter applied to the final audio mix
+/// when audio leveling is enabled.
+pub const AUDIO_LEVELING_FILTER: &str =
+    "loudnorm=I=-14:TP=-1.5:LRA=11,alimiter=limit=0.95:attack=5:release=50";
+
+/// Check if an optional cancel flag has been triggered.
+fn is_cancelled(cancel: Option<&Arc<AtomicBool>>) -> bool {
+    cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false)
+}
+
+/// Kill an FFmpeg process by PID (cross-platform) so Cancel takes effect immediately.
+fn kill_ffmpeg_pid(pid: u32) {
+    #[cfg(windows)]
+    {
+        let _ = cmd_no_window("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .status();
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StitchJob {
     pub ffmpeg: PathBuf,
@@ -151,6 +181,14 @@ pub struct StitchJob {
     pub companion_short_ai: Option<CompanionShortAiConfig>,
     pub kill_montage: Option<KillMontageConfig>,
     pub chapter_config: crate::chapters::ChapterConfig,
+    /// Separate game-audio volume multiplier (0.0..=1.5, default 1.0).
+    pub game_audio_volume: f32,
+    /// Background music mix volume multiplier (0.0..=1.0, default 0.35).
+    pub music_volume: f32,
+    /// Optional -14 LUFS loudness normalization + true-peak limiter on the final mix.
+    pub audio_normalize_enabled: bool,
+    /// Optional cancel flag to abort rendering cleanly without archiving clips.
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Debug, Clone)]
@@ -336,6 +374,31 @@ pub fn build_companion_short_filter(
     keep_game_audio: bool,
     music_input_idx: Option<usize>,
 ) -> (String, String, Option<String>, f64) {
+    build_companion_short_filter_ext(
+        clip_specs,
+        fps,
+        transition,
+        transition_dur,
+        keep_game_audio,
+        1.0,
+        music_input_idx,
+        if keep_game_audio { 0.35 } else { 0.85 },
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_companion_short_filter_ext(
+    clip_specs: &[(u32, u32, bool, f64)],
+    fps: u32,
+    transition: TransitionPreset,
+    transition_dur: f64,
+    keep_game_audio: bool,
+    game_audio_volume: f32,
+    music_input_idx: Option<usize>,
+    music_volume: f32,
+    audio_normalize: bool,
+) -> (String, String, Option<String>, f64) {
     let n = clip_specs.len();
     let mut fc = String::new();
 
@@ -415,23 +478,51 @@ pub fn build_companion_short_filter(
         )
     };
 
-    let final_a = if let Some(midx) = music_input_idx {
+    let game_a = if let Some(ref ga) = cur_a {
+        let gvol = game_audio_volume.clamp(0.0, 1.5);
+        if (gvol - 1.0).abs() > 0.01 {
+            fc.push_str(&format!("{ga}volume={gvol:.2}[sga_vol];\n"));
+            Some("[sga_vol]".to_string())
+        } else {
+            Some(ga.clone())
+        }
+    } else {
+        None
+    };
+
+    let mixed_a = if let Some(midx) = music_input_idx {
         let fade_dur = 1.8f64.min(timeline_dur * 0.25);
         let fade_st = (timeline_dur - fade_dur).max(0.0);
-        let vol = if keep_game_audio { 0.35 } else { 0.85 };
+        let vol = music_volume.clamp(0.0, 1.0);
         fc.push_str(&format!(
             "[{midx}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=0:{timeline_dur:.3},asetpts=PTS-STARTPTS,volume={vol:.2},afade=t=out:st={fade_st:.3}:d={fade_dur:.3}[smus];\n"
         ));
-        if let Some(ref ga) = cur_a {
+        if let Some(ref ga) = game_a {
             fc.push_str(&format!(
-                "{ga}[smus]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[saout];\n"
+                "{ga}[smus]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[samix];\n"
             ));
-            Some("[saout]".to_string())
+            Some("[samix]".to_string())
         } else {
             Some("[smus]".to_string())
         }
     } else {
-        cur_a
+        game_a
+    };
+
+    let final_a = if let Some(ref ma) = mixed_a {
+        if audio_normalize {
+            fc.push_str(&format!("{ma}{AUDIO_LEVELING_FILTER}[saout];\n"));
+            Some("[saout]".to_string())
+        } else {
+            if ma == "[samix]" {
+                fc.push_str("[samix]anull[saout];\n");
+                Some("[saout]".to_string())
+            } else {
+                Some(ma.clone())
+            }
+        }
+    } else {
+        None
     };
 
     let fc_clean = fc.trim_end().trim_end_matches(';').to_string();
@@ -666,15 +757,28 @@ where
         timeline_dur += outro_d;
     }
 
+    // Apply separate game-audio volume multiplier
+    let game_a = if let Some(ref ga) = cur_a {
+        let gvol = job.game_audio_volume.clamp(0.0, 1.5);
+        if (gvol - 1.0).abs() > 0.01 {
+            fc.push_str(&format!("{ga}volume={gvol:.2}[ga_vol];\n"));
+            Some("[ga_vol]".to_string())
+        } else {
+            Some(ga.clone())
+        }
+    } else {
+        None
+    };
+
     // Optional background music
-    let final_a = if let Some(midx) = music_input_idx {
+    let mixed_a = if let Some(midx) = music_input_idx {
         let fade_dur = 2.0f64.min(timeline_dur * 0.25);
         let fade_st = (timeline_dur - fade_dur).max(0.0);
-        let vol = if keep_game_audio { 0.35 } else { 0.85 };
+        let vol = job.music_volume.clamp(0.0, 1.0);
         fc.push_str(&format!(
             "[{midx}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=0:{timeline_dur:.3},asetpts=PTS-STARTPTS,volume={vol:.2},afade=t=out:st={fade_st:.3}:d={fade_dur:.3}[mus];\n"
         ));
-        if let Some(ref ga) = cur_a {
+        if let Some(ref ga) = game_a {
             fc.push_str(&format!(
                 "{ga}[mus]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout];\n"
             ));
@@ -683,7 +787,19 @@ where
             Some("[mus]".to_string())
         }
     } else {
-        cur_a
+        game_a
+    };
+
+    // Optional loudness normalization (~-14 LUFS) + true-peak limiter on the final mix
+    let final_a = if let Some(ref ma) = mixed_a {
+        if job.audio_normalize_enabled {
+            fc.push_str(&format!("{ma}{AUDIO_LEVELING_FILTER}[alev];\n"));
+            Some("[alev]".to_string())
+        } else {
+            Some(ma.clone())
+        }
+    } else {
+        None
     };
 
     // Strip trailing semicolon/newline from filter_complex
@@ -759,9 +875,31 @@ where
         ),
     );
 
+    if is_cancelled(job.cancel.as_ref()) {
+        if let Some(ref sp) = script_path { let _ = std::fs::remove_file(sp); }
+        return Err("Render cancelled by user.".to_string());
+    }
+
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Could not start ffmpeg: {e}"))?;
+
+    // Background cancel watchdog so Cancel kills FFmpeg immediately without waiting for progress output
+    let main_done = Arc::new(AtomicBool::new(false));
+    if let Some(ref cancel_flag) = job.cancel {
+        let cf = Arc::clone(cancel_flag);
+        let done = Arc::clone(&main_done);
+        let pid = child.id();
+        std::thread::spawn(move || {
+            while !done.load(Ordering::Relaxed) {
+                if cf.load(Ordering::Relaxed) {
+                    kill_ffmpeg_pid(pid);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+        });
+    }
 
     let stderr_handle = child.stderr.take().map(|err_pipe| {
         std::thread::spawn(move || {
@@ -801,10 +939,16 @@ where
     let status = child
         .wait()
         .map_err(|e| format!("Failed waiting for ffmpeg: {e}"))?;
+    main_done.store(true, Ordering::Relaxed);
     if let Some(ref sp) = script_path { let _ = std::fs::remove_file(sp); }
     let stderr_text = stderr_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
+
+    if is_cancelled(job.cancel.as_ref()) {
+        let _ = std::fs::remove_file(&out_path);
+        return Err("Render cancelled by user.".to_string());
+    }
 
     if !status.success() {
         let _ = std::fs::remove_file(&out_path);
@@ -874,13 +1018,16 @@ where
                 None
             };
 
-            let (sfc, s_cur_v, s_final_a, s_dur) = build_companion_short_filter(
+            let (sfc, s_cur_v, s_final_a, s_dur) = build_companion_short_filter_ext(
                 &specs,
                 fps,
                 job.transition,
                 job.transition_dur,
                 keep_game_audio,
+                job.game_audio_volume,
                 s_music_idx,
+                job.music_volume,
+                job.audio_normalize_enabled,
             );
 
             let main_stem = out_path
@@ -918,9 +1065,31 @@ where
             scmd.args(["-movflags", "+faststart"]).arg(&short_out);
             scmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
+            if is_cancelled(job.cancel.as_ref()) {
+                if let Some(ref sp) = s_script_path { let _ = std::fs::remove_file(sp); }
+                let _ = std::fs::remove_file(&out_path);
+                return Err("Render cancelled by user.".to_string());
+            }
+
             let mut schild = scmd
                 .spawn()
                 .map_err(|e| format!("Could not start ffmpeg for companion Short: {e}"))?;
+
+            let short_done = Arc::new(AtomicBool::new(false));
+            if let Some(ref cancel_flag) = job.cancel {
+                let cf = Arc::clone(cancel_flag);
+                let done = Arc::clone(&short_done);
+                let pid = schild.id();
+                std::thread::spawn(move || {
+                    while !done.load(Ordering::Relaxed) {
+                        if cf.load(Ordering::Relaxed) {
+                            kill_ffmpeg_pid(pid);
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(80));
+                    }
+                });
+            }
             let s_err_handle = schild.stderr.take().map(|err_pipe| {
                 std::thread::spawn(move || {
                     let mut s = String::new();
@@ -959,13 +1128,20 @@ where
             let s_status = schild
                 .wait()
                 .map_err(|e| format!("Failed waiting for companion Short ffmpeg: {e}"))?;
+            short_done.store(true, Ordering::Relaxed);
             if let Some(ref sp) = s_script_path {
                 let _ = std::fs::remove_file(sp);
             }
             let s_stderr = s_err_handle
                 .and_then(|h| h.join().ok())
                 .unwrap_or_default();
+            if is_cancelled(job.cancel.as_ref()) {
+                let _ = std::fs::remove_file(&short_out);
+                let _ = std::fs::remove_file(&out_path);
+                return Err("Render cancelled by user.".to_string());
+            }
             if s_status.success() && short_out.is_file() {
+                let _ = crate::pairing::save_pair_sidecar(&out_path, &short_out);
                 companion_short_path = Some(short_out);
             } else {
                 let _ = std::fs::remove_file(&short_out);

@@ -53,37 +53,151 @@ impl EncoderChoice {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum TransitionPreset {
-    InstantCut,
-    QuickFade,
-    FlashWhite,
-    ZoomIn,
-    WhipLeft,
-    WhipRight,
-    Dissolve,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransitionGroup {
+    Cuts,
+    Fades,
+    Slides,
+    Wipes,
+    ZoomsAndShapes,
 }
 
-impl TransitionPreset {
-    pub const ALL: [TransitionPreset; 7] = [
-        TransitionPreset::InstantCut,
-        TransitionPreset::QuickFade,
-        TransitionPreset::FlashWhite,
-        TransitionPreset::ZoomIn,
-        TransitionPreset::WhipLeft,
-        TransitionPreset::WhipRight,
-        TransitionPreset::Dissolve,
+impl TransitionGroup {
+    pub const ALL: [TransitionGroup; 5] = [
+        TransitionGroup::Cuts,
+        TransitionGroup::Fades,
+        TransitionGroup::Slides,
+        TransitionGroup::Wipes,
+        TransitionGroup::ZoomsAndShapes,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
+            TransitionGroup::Cuts => "Cuts",
+            TransitionGroup::Fades => "Fades",
+            TransitionGroup::Slides => "Slides & Whips",
+            TransitionGroup::Wipes => "Wipes",
+            TransitionGroup::ZoomsAndShapes => "Zooms & Shapes",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TransitionPreset {
+    // Cuts
+    InstantCut,
+    // Fades
+    QuickFade,
+    FadeBlack,
+    FlashWhite,
+    Dissolve,
+    FadeGrays,
+    // Slides & Whips
+    WhipLeft,
+    WhipRight,
+    SlideUp,
+    SlideDown,
+    SmoothLeft,
+    SmoothRight,
+    // Wipes
+    WipeLeft,
+    WipeRight,
+    WipeUp,
+    WipeDown,
+    DiagonalTl,
+    DiagonalTr,
+    // Zooms & Shapes
+    ZoomIn,
+    CircleOpen,
+    CircleClose,
+    Radial,
+    Pixelize,
+    HorizontalBlur,
+}
+
+impl TransitionPreset {
+    pub const ALL: [TransitionPreset; 24] = [
+        TransitionPreset::InstantCut,
+        TransitionPreset::QuickFade,
+        TransitionPreset::FadeBlack,
+        TransitionPreset::FlashWhite,
+        TransitionPreset::Dissolve,
+        TransitionPreset::FadeGrays,
+        TransitionPreset::WhipLeft,
+        TransitionPreset::WhipRight,
+        TransitionPreset::SlideUp,
+        TransitionPreset::SlideDown,
+        TransitionPreset::SmoothLeft,
+        TransitionPreset::SmoothRight,
+        TransitionPreset::WipeLeft,
+        TransitionPreset::WipeRight,
+        TransitionPreset::WipeUp,
+        TransitionPreset::WipeDown,
+        TransitionPreset::DiagonalTl,
+        TransitionPreset::DiagonalTr,
+        TransitionPreset::ZoomIn,
+        TransitionPreset::CircleOpen,
+        TransitionPreset::CircleClose,
+        TransitionPreset::Radial,
+        TransitionPreset::Pixelize,
+        TransitionPreset::HorizontalBlur,
+    ];
+
+    pub fn group(self) -> TransitionGroup {
+        match self {
+            TransitionPreset::InstantCut => TransitionGroup::Cuts,
+            TransitionPreset::QuickFade
+            | TransitionPreset::FadeBlack
+            | TransitionPreset::FlashWhite
+            | TransitionPreset::Dissolve
+            | TransitionPreset::FadeGrays => TransitionGroup::Fades,
+            TransitionPreset::WhipLeft
+            | TransitionPreset::WhipRight
+            | TransitionPreset::SlideUp
+            | TransitionPreset::SlideDown
+            | TransitionPreset::SmoothLeft
+            | TransitionPreset::SmoothRight => TransitionGroup::Slides,
+            TransitionPreset::WipeLeft
+            | TransitionPreset::WipeRight
+            | TransitionPreset::WipeUp
+            | TransitionPreset::WipeDown
+            | TransitionPreset::DiagonalTl
+            | TransitionPreset::DiagonalTr => TransitionGroup::Wipes,
+            TransitionPreset::ZoomIn
+            | TransitionPreset::CircleOpen
+            | TransitionPreset::CircleClose
+            | TransitionPreset::Radial
+            | TransitionPreset::Pixelize
+            | TransitionPreset::HorizontalBlur => TransitionGroup::ZoomsAndShapes,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
             TransitionPreset::InstantCut => "Instant Cut",
-            TransitionPreset::QuickFade => "Quick Fade",
+            TransitionPreset::QuickFade => "Crossfade",
+            TransitionPreset::FadeBlack => "Fade to Black",
             TransitionPreset::FlashWhite => "Flash White",
-            TransitionPreset::ZoomIn => "Zoom In",
+            TransitionPreset::Dissolve => "Dissolve",
+            TransitionPreset::FadeGrays => "Fade Grays",
             TransitionPreset::WhipLeft => "Whip Left",
             TransitionPreset::WhipRight => "Whip Right",
-            TransitionPreset::Dissolve => "Dissolve",
+            TransitionPreset::SlideUp => "Slide Up",
+            TransitionPreset::SlideDown => "Slide Down",
+            TransitionPreset::SmoothLeft => "Smooth Left",
+            TransitionPreset::SmoothRight => "Smooth Right",
+            TransitionPreset::WipeLeft => "Wipe Left",
+            TransitionPreset::WipeRight => "Wipe Right",
+            TransitionPreset::WipeUp => "Wipe Up",
+            TransitionPreset::WipeDown => "Wipe Down",
+            TransitionPreset::DiagonalTl => "Diagonal Top-Left",
+            TransitionPreset::DiagonalTr => "Diagonal Top-Right",
+            TransitionPreset::ZoomIn => "Zoom In",
+            TransitionPreset::CircleOpen => "Circle Open",
+            TransitionPreset::CircleClose => "Circle Close",
+            TransitionPreset::Radial => "Radial Spin",
+            TransitionPreset::Pixelize => "Pixelize",
+            TransitionPreset::HorizontalBlur => "Motion Blur",
         }
     }
 
@@ -91,11 +205,28 @@ impl TransitionPreset {
         match self {
             TransitionPreset::InstantCut => None,
             TransitionPreset::QuickFade => Some("fade"),
+            TransitionPreset::FadeBlack => Some("fadeblack"),
             TransitionPreset::FlashWhite => Some("fadewhite"),
-            TransitionPreset::ZoomIn => Some("zoomin"),
+            TransitionPreset::Dissolve => Some("dissolve"),
+            TransitionPreset::FadeGrays => Some("fadegrays"),
             TransitionPreset::WhipLeft => Some("slideleft"),
             TransitionPreset::WhipRight => Some("slideright"),
-            TransitionPreset::Dissolve => Some("dissolve"),
+            TransitionPreset::SlideUp => Some("slideup"),
+            TransitionPreset::SlideDown => Some("slidedown"),
+            TransitionPreset::SmoothLeft => Some("smoothleft"),
+            TransitionPreset::SmoothRight => Some("smoothright"),
+            TransitionPreset::WipeLeft => Some("wipeleft"),
+            TransitionPreset::WipeRight => Some("wiperight"),
+            TransitionPreset::WipeUp => Some("wipeup"),
+            TransitionPreset::WipeDown => Some("wipedown"),
+            TransitionPreset::DiagonalTl => Some("diagtl"),
+            TransitionPreset::DiagonalTr => Some("diagtr"),
+            TransitionPreset::ZoomIn => Some("zoomin"),
+            TransitionPreset::CircleOpen => Some("circleopen"),
+            TransitionPreset::CircleClose => Some("circleclose"),
+            TransitionPreset::Radial => Some("radial"),
+            TransitionPreset::Pixelize => Some("pixelize"),
+            TransitionPreset::HorizontalBlur => Some("hblur"),
         }
     }
 }
@@ -117,8 +248,20 @@ pub struct AppConfig {
     pub transition_dur: f32,
     pub outro_secs: u32,
     pub mute_game_audio: bool,
+    /// Separate game-audio volume multiplier (0.0..=1.5, default 1.0).
+    #[serde(default = "default_game_audio_volume")]
+    pub game_audio_volume: f32,
+    /// Background music mix volume multiplier (0.0..=1.0, default 0.35).
+    #[serde(default = "default_music_mix_volume")]
+    pub music_volume: f32,
+    /// Optional -14 LUFS loudness normalization + true-peak limiter on final mix (default on).
+    #[serde(default = "default_true")]
+    pub audio_normalize_enabled: bool,
     pub move_to_archive: bool,
     pub auto_trim_enabled: bool,
+    /// Optional AI-assisted dead-space trim refinement (only runs when Ollama is online).
+    #[serde(default)]
+    pub auto_trim_ai_refine: bool,
     pub trim_pad_secs: f32,
     pub trim_min_secs: f32,
     pub snap_to_beats: bool,
@@ -175,6 +318,12 @@ pub struct AppConfig {
     /// When true and a location segment is present, append " (Location)" to chapter labels.
     #[serde(default)]
     pub chapter_include_location: bool,
+    /// Check GitHub Releases in the background on startup for newer versions (default on).
+    #[serde(default = "default_true")]
+    pub check_updates_on_startup: bool,
+    /// User-saved Clip Stitcher presets (never stores credentials).
+    #[serde(default)]
+    pub saved_presets: Vec<crate::presets::SetupPreset>,
 }
 
 pub fn default_youtube_category() -> String {
@@ -195,6 +344,14 @@ pub fn default_kill_montage_beats() -> u32 {
 
 pub fn default_music_volume() -> u8 {
     45
+}
+
+pub fn default_game_audio_volume() -> f32 {
+    1.0
+}
+
+pub fn default_music_mix_volume() -> f32 {
+    0.35
 }
 
 fn default_true() -> bool {
@@ -222,8 +379,12 @@ impl Default for AppConfig {
             transition_dur: 0.4,
             outro_secs: 10,
             mute_game_audio: false,
+            game_audio_volume: default_game_audio_volume(),
+            music_volume: default_music_mix_volume(),
+            audio_normalize_enabled: true,
             move_to_archive: false,
             auto_trim_enabled: false,
+            auto_trim_ai_refine: false,
             trim_pad_secs: 0.5,
             trim_min_secs: 2.0,
             snap_to_beats: false,
@@ -248,6 +409,8 @@ impl Default for AppConfig {
             chapter_naming_mode: crate::chapters::ChapterNamingMode::Auto,
             chapter_prefix: String::new(),
             chapter_include_location: false,
+            check_updates_on_startup: true,
+            saved_presets: Vec::new(),
         }
     }
 }
@@ -353,6 +516,8 @@ impl AppConfig {
                     cfg.ollama_model = crate::ollama::DEFAULT_OLLAMA_MODEL.to_string();
                 }
                 cfg.music_preview_volume = cfg.music_preview_volume.min(100);
+                cfg.game_audio_volume = cfg.game_audio_volume.clamp(0.0, 1.5);
+                cfg.music_volume = cfg.music_volume.clamp(0.0, 1.0);
                 if cfg.youtube_default_category.trim().is_empty() {
                     cfg.youtube_default_category = default_youtube_category();
                 }
